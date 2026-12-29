@@ -1,0 +1,23 @@
+/* Cloudflare Workers Free adapter. Prepared public book facts only; no user history upload. */
+import {CatalogError,parseFilters} from '../server/filters.mjs';
+const HEADERS={'content-type':'application/json; charset=utf-8','x-content-type-options':'nosniff','referrer-policy':'no-referrer'};
+function json(body,status=200,origin=null){const headers={...HEADERS,'cache-control':status===200?'public, max-age=30':'no-store','vary':'Origin'};if(origin)headers['access-control-allow-origin']=origin;return new Response(JSON.stringify(body),{status,headers});}
+function allowedOrigin(request,env){const origin=request.headers.get('Origin');if(!origin)return null;const allowed=(env.ALLOWED_ORIGINS||'https://lbdawg.github.io').split(',').map(x=>x.trim());return allowed.includes(origin)?origin:null;}
+async function metadata(db){const rows=await db.prepare("SELECT key,value FROM pt_prepared_metadata_v1 WHERE key IN ('version','built_at')").all();return Object.fromEntries(rows.results.map(row=>[row.key,row.value]));}
+function predicate(f){const clauses=['is_ready=1','original_year>=?','original_year<=?'],values=[f.low,f.high];if(f.category!=='both'){clauses.push('category=?');values.push(f.category);}if(f.format==='standalone')clauses.push("(format='standalone' OR (format='unknown' AND assessed_self_contained=1))");else if(f.format==='series'){clauses.push('format=?');values.push('series');}return {where:clauses.join(' AND '),values};}
+export async function preparedFeed(db,params){
+ const f=parseFilters(params),meta=await metadata(db);if(params.get('version')&&params.get('version')!==meta.version)throw new CatalogError('The checked catalog changed. Restart paging without clearing saved or seen books.',409);
+ const {where,values}=predicate(f);
+ const total=Number((await db.prepare(`SELECT COUNT(*) AS count FROM pt_prepared_books_v1 WHERE ${where}`).bind(...values).first()).count);
+ const rows=await db.prepare(`SELECT record_json FROM pt_prepared_books_v1 WHERE ${where} ORDER BY CASE WHEN series_position>1 THEN 1 ELSE 0 END,ordinal LIMIT ? OFFSET ?`).bind(...values,f.limit,f.offset).all();const books=rows.results.map(row=>JSON.parse(row.record_json));
+ return {version:meta.version,builtAt:meta.built_at,books,totalPrepared:total,nextCursor:f.offset+books.length<total?String(f.offset+books.length):null,hasMore:f.offset+books.length<total,filters:{category:f.category,format:f.format,decade:f.decade,era:f.era},state:f.low>f.high?'incompatible_dates':books.length?'ready':'no_prepared_matches',replenishment:{configured:false,state:'production_ingestion_not_configured'},verification:'Evidence-screened candidates; not a full-book content guarantee.'};
+}
+export async function coverage(db){const meta=await metadata(db);return {ok:true,version:meta.version,builtAt:meta.built_at,totalPrepared:Number((await db.prepare('SELECT COUNT(*) AS count FROM pt_prepared_books_v1 WHERE is_ready=1').first()).count),categories:(await db.prepare('SELECT category,COUNT(*) AS count FROM pt_prepared_books_v1 WHERE is_ready=1 GROUP BY category').all()).results,formats:(await db.prepare('SELECT format,COUNT(*) AS count FROM pt_prepared_books_v1 WHERE is_ready=1 GROUP BY format').all()).results,decades:(await db.prepare('SELECT (original_year/10)*10 AS decade,COUNT(*) AS count FROM pt_prepared_books_v1 WHERE is_ready=1 GROUP BY decade ORDER BY decade').all()).results,replenishmentConfigured:false};}
+export default {async fetch(request,env){
+ const url=new URL(request.url),origin=allowedOrigin(request,env);
+ if(!url.pathname.startsWith('/api/'))return env.ASSETS?env.ASSETS.fetch(request):json({error:'Prepared interface assets are not configured.'},503,origin);
+ if(request.method==='OPTIONS'){if(request.headers.get('Origin')&&!origin)return json({error:'Origin not allowed.'},403);return new Response(null,{status:204,headers:{...HEADERS,...(origin?{'access-control-allow-origin':origin}:{}),'access-control-allow-methods':'GET, OPTIONS'}});}
+ if(request.method!=='GET')return json({error:'This prepared catalog endpoint is read-only.'},405,origin);
+ if(!env.CATALOG_DB)return json({error:'The prepared database is not connected yet. No raw catalog fallback is used.'},503,origin);
+ try{if(url.pathname==='/api/feed')return json(await preparedFeed(env.CATALOG_DB,url.searchParams),200,origin);if(['/api/coverage','/api/health'].includes(url.pathname))return json(await coverage(env.CATALOG_DB),200,origin);return json({error:'Not found.'},404,origin);}catch(error){return json({error:error instanceof CatalogError?error.message:'The prepared catalog could not be read.'},error instanceof CatalogError?error.status:503,origin);}
+}};

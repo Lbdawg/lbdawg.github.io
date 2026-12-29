@@ -6,3 +6,5 @@ data/reviewed-input.json
 data/approvals.json
 research/
 public/
+worker/seed.sql
+.wrangler/
