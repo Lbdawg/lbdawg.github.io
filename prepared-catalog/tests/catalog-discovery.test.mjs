@@ -81,20 +81,20 @@ test('invalid/injected filters and incompatible ranges make zero requests',async
 });
 
 test('unfiltered query is exactly one subject plus language, with no expensive OR/NOT/default year range',async()=>{
- const expected=['subject:"popular science"','subject:"social history"','subject:memoir','subject:workplace','subject:friendship','subject:"literary fiction"'];
+ const expected=['subject:"popular science"','subject:"social history"','subject:memoir','subject:workplace','subject:friendship','subject:"literary fiction"','subject:linguistics','subject:"natural history"','subject:"history of science"','subject:geology','subject:botany','subject:"material culture"'];
  for(let i=0;i<expected.length;i++){
-  const s=setup();let n=0;const out=await discover({...s,filters:{era:'all',decade:'all'},random:()=>n++===0?(i+.1)/6:0});
+  const s=setup();let n=0;const out=await discover({...s,filters:{era:'all',decade:'all'},random:()=>n++===0?(i+.1)/expected.length:0});
   assert.equal(out.errorCategory,null);const q=new URL(s.calls[0].url).searchParams.get('q');
   assert.equal(q,`${expected[i]} AND language:eng`);assert.equal((q.match(/subject:/g)||[]).length,1);
   assert.doesNotMatch(q,/\b(?:OR|NOT)\b|first_publish_year/);assert.equal(s.calls.length,1);
  }
 });
 
-test('six editorial lanes and four bounded pages vary independently without behavior learning',async()=>{
+test('twelve editorial lanes and four no-sequence fallback pages vary independently without behavior learning',async()=>{
  const lanes=new Set(),queries=new Set(),pages=new Set();
- for(let i=0;i<6;i++){const s=setup();let n=0;const out=await discover({...s,random:()=>n++===0?(i+.1)/6:.99});lanes.add(out.stats.lane);queries.add(new URL(s.calls[0].url).searchParams.get('q'));assert.equal(out.stats.page,4);}
+ for(let i=0;i<12;i++){const s=setup();let n=0;const out=await discover({...s,random:()=>n++===0?(i+.1)/12:.99});lanes.add(out.stats.lane);queries.add(new URL(s.calls[0].url).searchParams.get('q'));assert.equal(out.stats.page,4);}
  for(const r of [0,.25,.5,.75]){const out=await discover({...setup(),random:()=>r});pages.add(out.stats.page);}
- assert.equal(lanes.size,6);assert.equal(queries.size,6);assert.deepEqual([...pages],[1,2,3,4]);
+ assert.equal(lanes.size,12);assert.equal(queries.size,12);assert.deepEqual([...pages],[1,2,3,4]);
  for(const r of [-1,1,NaN,Infinity]){const s=setup();assert.equal((await discover({...s,random:()=>r})).errorCategory,'invalid_random');assert.equal(s.calls.length,0);}
 });
 
@@ -149,7 +149,7 @@ test('network failure and missing fetch fail closed with no exception details/cr
 
 
 test('persistent supply sequence moves beyond a four-page collection without history-based ranking',async()=>{
- for(const [sequence,page,lane] of [[0,1,'popular-science'],[24,5,'popular-science'],[80,14,'adult-memoir'],[600,101,'popular-science']]){
+ for(const [sequence,page,lane] of [[0,1,'popular-science'],[48,5,'popular-science'],[80,7,'science-history'],[600,51,'popular-science']]){
   const s=setup();const out=await discover({...s,sequence});assert.equal(out.stats.page,page);assert.equal(out.stats.lane,lane);assert.equal(new URL(s.calls[0].url).searchParams.get('page'),String(page));
  }
 });
