@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f4ef"><title>Plot Twist — Your next great read</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="plot-twist-screening-version" content="2"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f4ef"><title>Plot Twist — Your next great read</title>
 <style>
 /* Swipe-first layout: controls remain optional. */
 
@@ -31,11 +31,11 @@
 (function(root){
 'use strict';
 const blocked=[
-'family life','family conflict','family relationships','families','parenting','parent and child','mothers and daughters','fathers and sons','teenagers','children','childhood','kidnapping','abduction','separation of families',
-'thriller','thrillers','suspense','murder','assassination','serial killer','graphic violence','war stories','war fiction','military fiction','horror',
+'family life','family conflict','family conflicts','family relationships','families','parenting','parent and child','mothers and daughters','fathers and sons','teenager','teenagers','child','children','childhood','kidnap','kidnaps','kidnapped','kidnapping','abducted','abduction','abductions','separation of families',
+'thriller','thrillers','suspense','murder','murders','assassination','serial killer','serial killers','missing person','missing persons','missing people','disappearance','disappearances','police procedural','police procedurals','policewomen','criminal investigation','criminal investigations','crime fiction','graphic violence','war stories','war fiction','military fiction','horror',
 'abuse','abusive','domestic violence','toxic relationship','toxic romance','emotional manipulation','coercive control',
 'lgbt','lgbtq','lgbtq+','queer fiction','queer romance','gay romance','lesbian romance','gay fiction','lesbian fiction','gay men','lesbians','transgender','homosexuality',
-'dragons','elves','monsters','epic fantasy','high fantasy','sword and sorcery','imaginary worlds','fantasy fiction',
+'dragon','dragons','elf','elves','monster','monsters','goblin','goblins','ogre','ogres','vampire','vampires','werewolf','werewolves','wizard','wizards','sorcerer','sorcerers','epic fantasy','high fantasy','sword and sorcery','imaginary world','imaginary worlds','imaginary planet','imaginary planets','imaginary place','imaginary places','alien world','alien worlds','space opera','fantasy fiction',
 'juvenile','young adult','picture book','picture books','textbook','textbooks','study guide','study guides','school reader','study and teaching','handbooks, manuals',
 'self-help','self help','self-improvement','motivational','video game guide','business','finance','investing','investment','cookbook','cookbooks','cookery','dieting','travel guide','travel guides','guidebook','guidebooks','how-to','do it yourself','politics','political science','religion','spirituality','theology'
 ];
@@ -61,13 +61,46 @@ const known={
 };
 const plain=s=>String(s||'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
 const key=b=>plain(b.title)+'|'+plain(b.author);
-const has=(text,term)=>new RegExp('(^|[^a-z0-9])'+term.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'([^a-z0-9]|$)','i').test(text);
-function screen(doc){
- const text=[doc.title,doc.subtitle,...(Array.isArray(doc.subject)?doc.subject:[])].filter(x=>typeof x==='string').join(' | ').toLowerCase().replace(/_/g,' ');
- return !blocked.some(term=>has(text,term));
+const has=(text,term)=>(' '+plain(text)+' ').includes(' '+plain(term)+' ');
+const strings=value=>Array.isArray(value)?value.flatMap(strings):typeof value==='string'?[value]:value&&typeof value.value==='string'?[value.value]:[];
+const informative=tag=>!(/^(fiction|nonfiction|non fiction|general|accessible book|protected daisy|in library|large type books|english language|science fiction general|fiction science fiction general|fiction general)$/.test(plain(tag)));
+// Confirmed conflicting work records must not evade screening through a sparse duplicate.
+const excludedWorks=new Set(['/works/OL12518599W','/works/OL15408669W']);
+function recordKey(doc){return key({title:doc.title,author:strings(doc.author_name).slice(0,3).join(', ')});}
+function evidence(doc){return [doc.title,doc.subtitle,...strings(doc.subject),...strings(doc.subjects),...strings(doc.description),...strings(doc.first_sentence)].filter(x=>typeof x==='string').join(' | ');}
+function blockReason(doc,category){
+ const ids=[doc.key,...strings(doc.work_ids)];
+ if(ids.some(id=>excludedWorks.has(id)))return 'Confirmed excluded work';
+ if(/^the listing agent(?: |$)/.test(plain(doc.title))&&strings(doc.author_name).some(a=>plain(a)==='rosemarie naramore'))return 'Confirmed excluded title and author';
+ const text=evidence(doc);
+ const hit=blocked.find(term=>has(text,term));if(hit)return 'Excluded theme: '+hit;
+ const tags=[...strings(doc.subject),...strings(doc.subjects)];
+ const fiction=category==='fiction'||tags.some(t=>has(t,'fiction'));
+ if(fiction&&tags.some(t=>has(t,'investigation')||has(t,'investigations')||has(t,'detective')||has(t,'detectives')||has(t,'mystery')))return 'Crime/investigation fiction';
+ // Magical realism remains eligible; an unsupported generic fantasy label does not.
+ if(tags.some(t=>has(t,'fantasy'))&&!tags.some(t=>has(t,'magical realism')))return 'Fantasy catalog category';
+ return '';
 }
+function screen(doc,category){return !blockReason(doc,category);}
+function enoughEvidence(doc){
+ const tags=[...new Set([...strings(doc.subject),...strings(doc.subjects)].map(plain))].filter(informative);
+ const description=strings(doc.description).join(' ').trim();
+ return tags.length>=2||(tags.length>=1&&description.length>=140);
+}
+function mergeRecords(previous,next){
+ if(!previous)return {...next,subject:[...new Set(strings(next.subject))],work_ids:[...new Set([next.key,...strings(next.work_ids)].filter(Boolean))]};
+ return {...previous,
+  subject:[...new Set([...strings(previous.subject),...strings(next.subject)])],
+  work_ids:[...new Set([previous.key,next.key,...strings(previous.work_ids),...strings(next.work_ids)].filter(Boolean))],
+  description:[...new Set([...strings(previous.description),...strings(next.description)])],
+  first_sentence:[...new Set([...strings(previous.first_sentence),...strings(next.first_sentence)])],
+  subtitle:[...strings(previous.subtitle),...strings(next.subtitle)].filter(Boolean).join(' | ')
+ };
+}
+function asRecord(book){return {key:book.id,title:book.title,subtitle:book.subtitle,author_name:[book.author],subject:strings(book.subjects),description:book.summary,first_sentence:book.first_sentence,work_ids:book.work_ids};}
+function bookAllowed(book){return screen(asRecord(book),book.category);}
 function normalize(doc,category){
- if(!doc||!/^\/works\/OL\d+W$/.test(doc.key||'')||typeof doc.title!=='string'||!screen(doc))return null;
+ if(!doc||!/^\/works\/OL\d+W$/.test(doc.key||'')||typeof doc.title!=='string'||!screen(doc,category)||!enoughEvidence(doc))return null;
  const author=(Array.isArray(doc.author_name)?doc.author_name:[]).filter(x=>typeof x==='string').slice(0,3).join(', ');
  if(!author)return null;
  const tags=(Array.isArray(doc.subject)?doc.subject:[]).filter(s=>typeof s==='string');
@@ -78,7 +111,7 @@ function normalize(doc,category){
  const useful=tags.filter(s=>s.length<65&&!/^accessible book|protected daisy|in library|large type|english language/i.test(s));
  const b={id:doc.key,title:doc.title,author,year,category,genre:category==='fiction'?'Fiction':'Nonfiction',subjects:tags,
  summary:useful.length?'Catalog topics: '+useful.slice(0,4).join(' · ')+'.':'A new catalog candidate. A detailed description has not been provided.',
- series:'',volume:0,format:'unknown',source:'https://openlibrary.org'+doc.key,note:'Screened automatically using titles and catalog tags only. Missing metadata can hide unwanted themes. Not full-book content verification.'};
+ series:'',volume:0,format:'unknown',source:'https://openlibrary.org'+doc.key,work_ids:[doc.key,...strings(doc.work_ids)],first_sentence:strings(doc.first_sentence),note:'Screened automatically using titles and catalog tags only. Missing metadata can hide unwanted themes. Not full-book content verification.'};
  Object.assign(b,known[key(b)]||{});
  const explicit=[doc.title,doc.subtitle||''].join(' ').match(/\b(?:book|volume|vol\.?)\s+(\d{1,2}|one|two|three)\b/i);
  if(explicit&&b.format==='unknown'){
@@ -100,7 +133,7 @@ function query(category,page,filters){
  let q='language:eng AND ('+choices+')';
  if(category==='fiction')q+=' AND subject:fiction';
  if(low!==1||high!==new Date().getFullYear())q+=' AND first_publish_year:['+low+' TO '+high+']';
- return 'https://openlibrary.org/search.json?'+new URLSearchParams({q,fields:'key,title,subtitle,author_name,first_publish_year,subject',sort:'key',page:String(page),limit:'60'});
+ return 'https://openlibrary.org/search.json?'+new URLSearchParams({q,fields:'key,title,subtitle,author_name,first_publish_year,subject,first_sentence',sort:'key',page:String(page),limit:'60'});
 }
 function matches(book,f){
  if(f.category!=='both'&&book.category!==f.category)return false;
@@ -110,13 +143,14 @@ function matches(book,f){
  if(f.format==='standalone'&&book.format!=='standalone')return false;
  return true;
 }
-root.PlotTwistCatalog={blocked,subjects,plain,key,screen,normalize,query,matches,yearRange,known};
+root.PlotTwistCatalog={screeningVersion:2,blocked,subjects,plain,key,screen,blockReason,enoughEvidence,normalize,query,matches,yearRange,known,recordKey,mergeRecords,asRecord,bookAllowed};
 })(typeof window!=='undefined'?window:globalThis);
 </script><script>(function(){
 'use strict';
 const $=id=>document.getElementById(id),C=window.PlotTwistCatalog;
 const palette=[['#244f4b','#ecdcb4','#e8eadf'],['#ae5b40','#f6e0b2','#efe6da'],['#d0b36b','#273e36','#eae7da'],['#36465c','#f2d6a7','#e2e6e8'],['#6d7450','#f9e5bd','#e8e9db'],['#784b4d','#f0d9b7','#eee4dd']];
 const all=new Map(),saved=new Map(),seen=new Set(),history=[];
+const catalogRecords=new Map(),rejectedKeys=new Set();
 const storageKey='plot-twist.library.v2';
 let current=null,queue=[],category='both',format='all',busy=false,storage=true,generation=0,loading=false,controller=null,retryTimer=null,toastTimer=null,flip=0,lastRequest=0,failures=0;
 let pages={fiction:1,nonfiction:1},ended={fiction:false,nonfiction:false};
@@ -126,7 +160,7 @@ function persist(){try{localStorage.setItem(storageKey,JSON.stringify({seen:[...
 function status(message){$('network-status').textContent=message;}
 function toast(message){$('toast').textContent=message;$('toast').classList.add('visible');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').classList.remove('visible'),2400);}
 function filters(){return {category,format,decade:$('decade').value,era:$('era').value};}
-function available(){return [...all.values()].filter(b=>C.matches(b,filters())&&!seen.has(C.key(b))&&!saved.has(C.key(b))&&(!current||C.key(b)!==C.key(current)));}
+function available(){return [...all.values()].filter(b=>!rejectedKeys.has(C.key(b))&&C.bookAllowed(b)&&C.matches(b,filters())&&!seen.has(C.key(b))&&!saved.has(C.key(b))&&(!current||C.key(b)!==C.key(current)));}
 function reorder(){queue=available();queue.sort((a,b)=>(a.volume>1?1:0)-(b.volume>1?1:0));}
 function activeSources(){return category==='both'?['fiction','nonfiction']:[category];}
 function exhausted(){return activeSources().every(c=>ended[c]);}
@@ -151,7 +185,26 @@ function render(){
  $('announcer').textContent=b.title+', by '+b.author+'. '+(b.year||'Publication year unstated')+'. '+$('series-label').textContent;
 }
 function next(){reorder();current=queue.shift()||null;render();prefetch();}
-function add(book){if(!good(book))return;const k=C.key(book);if(!all.has(k))all.set(k,book);}
+function add(book){if(!good(book)||!C.bookAllowed(book))return;const k=C.key(book);if(rejectedKeys.has(k))return;if(!all.has(k))all.set(k,book);}
+function ingest(docs,source){
+ const touched=new Set();let added=0;
+ // Combine every duplicate's evidence before admitting any item from this batch.
+ for(const raw of docs){
+  if(!raw||typeof raw.title!=='string'||!Array.isArray(raw.author_name))continue;
+  const k=C.recordKey(raw);catalogRecords.set(k,C.mergeRecords(catalogRecords.get(k),raw));touched.add(k);
+ }
+ for(const k of touched){
+  const raw=catalogRecords.get(k);
+  if(C.blockReason(raw,source)){
+   rejectedKeys.add(k);all.delete(k);
+   if(current&&C.key(current)===k&&!busy)current=null;
+   continue;
+  }
+  const book=C.normalize(raw,source);
+  if(book){const size=all.size;add(book);if(all.size>size)added++;}
+ }
+ return added;
+}
 function abortError(){return new DOMException('Aborted','AbortError');}
 function pause(ms,signal){return new Promise((resolve,reject)=>{if(signal.aborted)return reject(abortError());const timer=setTimeout(done,ms);function done(){signal.removeEventListener('abort',stop);resolve();}function stop(){clearTimeout(timer);reject(abortError());}signal.addEventListener('abort',stop,{once:true});});}
 async function catalogFetch(url,signal){
@@ -172,10 +225,10 @@ async function prefetch(){
    if(token!==generation)return;
    pages[source]=page+1;const total=Number(data.numFound??data.num_found??0);
    ended[source]=data.docs.length===0||page*60>=total;
-   for(const raw of data.docs){const book=C.normalize(raw,source);if(book){const count=all.size;add(book);if(all.size>count)kept++;}}
+   kept+=ingest(data.docs,source);
    failures=0;checked++;reorder();
    if(!current)current=queue.shift()||null;
-   render();status(`Catalog connected · ${kept} candidates added in this batch. Theme screening uses metadata, not full books.`);
+   render();status(`Catalog connected · ${kept} candidates added in this batch. Metadata screened; thin records withheld. Full-book screening remains incomplete.`);
   }
  }catch(error){
   if(token!==generation)return;
@@ -197,7 +250,7 @@ function act(action){
  persist();const card=$('book-card');card.classList.add(action==='save'?'out-right':'out-left');
  setTimeout(()=>{current=null;next();card.classList.remove('out-right','out-left');card.style.transform='';busy=false;},matchMedia('(prefers-reduced-motion: reduce)').matches?0:190);
 }
-function undo(){if(busy||!history.length)return;const last=history.pop(),k=C.key(last.book);seen.delete(k);if(last.action==='save'&&!last.wasSaved)saved.delete(k);category=last.filters.category;format=last.filters.format;$('decade').value=last.filters.decade;$('era').value=last.filters.era;rebuild();current=last.book;persist();reorder();render();toast('Last swipe undone.');}
+function undo(){if(busy||!history.length)return;const last=history.pop(),k=C.key(last.book);if(rejectedKeys.has(k)||!C.bookAllowed(last.book)){render();toast('That book was removed by the corrected screening.');return;}seen.delete(k);if(last.action==='save'&&!last.wasSaved)saved.delete(k);category=last.filters.category;format=last.filters.format;$('decade').value=last.filters.decade;$('era').value=last.filters.era;rebuild();current=last.book;persist();reorder();render();toast('Last swipe undone.');}
 function reset(){category='both';format='all';$('decade').value='all';$('era').value='all';rebuild();}
 function showShelf(){
  const list=$('shelf-list');list.replaceChildren();
