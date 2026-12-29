@@ -23,6 +23,15 @@ CREATE TABLE IF NOT EXISTS pt_supply_holds_v1 (
  aliases_json TEXT NOT NULL, reasons_json TEXT NOT NULL, source_urls_json TEXT NOT NULL,
  created_at INTEGER NOT NULL
 );
+-- Explicit-filter discovery only: no personal history and no reset on migration.
+CREATE TABLE IF NOT EXISTS pt_supply_filter_cursors_v1 (
+ filter_key TEXT PRIMARY KEY, next_sequence INTEGER NOT NULL CHECK(next_sequence>=0)
+);
+CREATE TABLE IF NOT EXISTS pt_supply_job_discovery_v1 (
+ job_id TEXT PRIMARY KEY, filter_key TEXT NOT NULL,
+ discovery_sequence INTEGER NOT NULL CHECK(discovery_sequence>=0),
+ UNIQUE(filter_key,discovery_sequence)
+);
 CREATE TABLE IF NOT EXISTS pt_supply_metadata_v1 (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL DEFAULT 0,
  updated_at INTEGER NOT NULL
