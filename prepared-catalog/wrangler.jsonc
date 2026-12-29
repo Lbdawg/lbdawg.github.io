@@ -19,6 +19,7 @@
 		"ALLOWED_ORIGINS": "https://lbdawg.github.io",
 		"SUPPLY_ENABLED": "false",
 		"DISCOVERY_MODE": "catalog",
+		"REVIEW_PROTOCOL": "two_stage",
 		"WORKERS_FREE_CONFIRMED": "true"
 	},
 	"d1_databases": [
