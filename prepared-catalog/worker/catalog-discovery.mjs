@@ -16,7 +16,13 @@ const LANES=Object.freeze([
  {id:'adult-memoir',category:'nonfiction',q:'subject:memoir'},
  {id:'adult-work',category:'fiction',q:'subject:workplace'},
  {id:'adult-friendship',category:'fiction',q:'subject:friendship'},
- {id:'grounded-literary',category:'fiction',q:'subject:"literary fiction"'}
+ {id:'grounded-literary',category:'fiction',q:'subject:"literary fiction"'},
+ {id:'language-history',category:'nonfiction',q:'subject:linguistics'},
+ {id:'natural-history',category:'nonfiction',q:'subject:"natural history"'},
+ {id:'science-history',category:'nonfiction',q:'subject:"history of science"'},
+ {id:'earth-science',category:'nonfiction',q:'subject:geology'},
+ {id:'plant-science',category:'nonfiction',q:'subject:botany'},
+ {id:'everyday-objects',category:'nonfiction',q:'subject:"material culture"'}
 ]);
 class DiscoveryError extends Error {constructor(category){super(category);this.category=category;}}
 const stop=category=>{throw new DiscoveryError(category);};

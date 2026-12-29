@@ -28,12 +28,13 @@ function hasPositiveSelfContained(text) {
   );
 }
 
-export function buildReviewTransport(candidate, sources) {
+export function buildReviewTransport(candidate, sources, {idPrefix=''} = {}) {
+  if(typeof idPrefix!=='string'||!/^[A-Za-z0-9_-]{0,30}$/.test(idPrefix))throw new Error('Invalid internal source prefix');
   const sourceMap=new Map(), years=new Set();
   const payload={title:candidate.title,author:candidate.author,sources:[]};
   let maxSegment=0, sourceText='';
   for (const [index,source] of sources.entries()) {
-    const id=`s${index}`, catalog=isCatalogRecordURL(source.url);
+    const id=`${idPrefix}s${index}`, catalog=isCatalogRecordURL(source.url);
     const text=source.text.slice(0,LIMITS.sourceChars);
     const segments=segmentsOf(text,catalog);
     // Keep a separate, immutable-by-payload-copy mapping. Payload mutations or
