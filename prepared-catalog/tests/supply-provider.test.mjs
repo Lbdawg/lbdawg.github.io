@@ -18,7 +18,7 @@ const proposal={candidates:[{title,author,source_urls:[publisher,review]}]};
 function setup({r=record(),proposalValue=proposal,source=text,fetchOverride,aiOverride}={}){const calls=[],fetchCalls=[];const env={WORKERS_FREE_CONFIRMED:'true',AI:{async run(model,input){calls.push({model,input});return aiOverride?aiOverride(model,input,calls.length):{response:JSON.stringify(calls.length===1?proposalValue:{records:[r]})};}}};const fetcher=async(url,options)=>{fetchCalls.push({url,options});if(fetchOverride)return fetchOverride(url,options);return new Response(`<html><nav>unrelated dragons</nav><main>${source}</main><footer>other books</footer></html>`,{headers:{'content-type':'text/html'}});};return {env,fetcher,calls,fetchCalls};}
 function checked(r=record(),ss=sources()){return validateReviewedResult(r,{candidate:{title,author},sources:ss,currentYear:2026});}
 
-test('static documented included-free model cannot be overridden or routed through a gateway',async()=>{assert.equal(MODEL,'@cf/mistralai/mistral-small-3.1-24b-instruct');const s=setup();s.env.MODEL='@cf/zai-org/glm-5.3';s.env.AI_MODEL='@cf/moonshotai/kimi-k2.6';s.env.AI_GATEWAY='must-not-be-used';const run=s.env.AI.run;s.env.AI.run=function(...args){assert.equal(args.length,2);assert.equal(args[0],'@cf/mistralai/mistral-small-3.1-24b-instruct');assert.deepEqual(Object.keys(args[1]).sort(),['max_tokens','messages','stream','temperature']);return run(...args);};const out=await produceReviewedCandidates(s);assert.equal(out.readyRecords.length,1,JSON.stringify(out));assert.equal(s.calls.length,2);});
+test('static documented included-free model cannot be overridden or routed through a gateway',async()=>{assert.equal(MODEL,'@cf/meta/llama-3.3-70b-instruct-fp8-fast');const s=setup();s.env.MODEL='@cf/zai-org/glm-5.3';s.env.AI_MODEL='@cf/moonshotai/kimi-k2.6';s.env.AI_GATEWAY='must-not-be-used';const run=s.env.AI.run;s.env.AI.run=function(...args){assert.equal(args.length,2);assert.equal(args[0],'@cf/meta/llama-3.3-70b-instruct-fp8-fast');assert.deepEqual(Object.keys(args[1]).sort(),['max_tokens','messages','stream','temperature']);return run(...args);};const out=await produceReviewedCandidates(s);assert.equal(out.readyRecords.length,1,JSON.stringify(out));assert.equal(s.calls.length,2);});
 
 test('actual retrieved sources can yield a schema-compatible paraphrased public record',async()=>{const s=setup();const out=await produceReviewedCandidates({...s,filters:{category:'fiction'}});assert.equal(out.errorCategory,null);assert.equal(out.readyRecords.length,1,JSON.stringify(out));const b=out.readyRecords[0];assert.equal(b.confidence,'supported');assert.equal(b.format,'unknown');assert.equal(b.format_assessment,null);assert.equal(b.source_urls.length,2);assert.equal(b.verification,'Evidence-screened from cited sources; not full-book content verification.');for(const key of ['evidence','assessment','quote','prompt','sources'])assert.equal(key in b,false);assert.equal(s.calls.length,2);assert.ok(s.calls.every(c=>c.model===MODEL&&!c.input.response_format));assert.ok(s.fetchCalls.every(c=>c.options.redirect==='manual'&&c.options.credentials==='omit'));});
 
@@ -59,3 +59,34 @@ test('semantic category/format witnesses cannot be literal but unrelated approva
 test('subtitle/edition variants cannot recycle an existing title',async()=>{const s=setup();const out=await produceReviewedCandidates({...s,existingTitles:[`${title}: A Novel (Second Edition)`]});assert.equal(out.readyRecords.length,0);assert.equal(s.fetchCalls.length,0);});
 
 test('a stalled second inference terminates with hold and two pinned-model calls only',async()=>{const s=setup({aiOverride:(_m,_p,n)=>n===1?{response:proposal}:new Promise(()=>{})});const out=await produceReviewedCandidates({...s,deadlineMs:35});assert.equal(out.readyRecords.length,0);assert.equal(out.errorCategory,'deadline_exceeded');assert.equal(s.calls.length,2);assert.equal(out.holds[0].reason,'deadline_exceeded');});
+
+test('observed binding envelopes: single fenced JSON and choices are parsed without accepting surrounding prose',async()=>{
+ for(const shape of ['fenced','choices']){
+  const s=setup({aiOverride:(_m,_i,n)=>{const value=JSON.stringify(n===1?proposal:{records:[record()]});return shape==='fenced'?{response:'```json\n'+value+'\n```'}:{choices:[{message:{content:value}}]};}});
+  const out=await produceReviewedCandidates(s);assert.equal(out.readyRecords.length,1,JSON.stringify(out));
+ }
+ const s=setup({aiOverride:()=>({response:'Trust me.\n```json\n'+JSON.stringify(proposal)+'\n```'})});
+ assert.equal((await produceReviewedCandidates(s)).errorCategory,'invalid_model_output');
+});
+
+test('narrow documented library API can witness first publication, never arbitrary search or edition year',()=>{
+ const api='https://openlibrary.org/search.json?'+new URLSearchParams({q:'key:/works/OL123W',fields:'key,title,author_name,first_publish_year',limit:'1'});
+ assert.equal(sourceURL(api)?.type,'library');
+ for(const bad of [api+'&token=secret',api.replace('limit=1','limit=12'),api.replace('first_publish_year','publish_date'),'https://openlibrary.org/verify_human?next=/works/OL123W','https://openlibrary.org/search.json?q=anything'])assert.equal(sourceURL(bad),null,bad);
+ const catalog=JSON.stringify({key:'/works/OL123W',title,author_name:[author],first_publish_year:2014});
+ const r=record();for(const e of r.evidence)e.url=review;r.evidence[0]={field:'original_year',url:api,quote:'"first_publish_year":2014}'};r.evidence.find(e=>e.field==='category').quote='The novel follows adult conservators repairing damaged maps in a museum.';
+ const ss=[{url:api,text:catalog,type:'library',fetched:true},{url:review,text:text.replace('First published in 2014 as an original novel.','An original novel.'),type:'review',fetched:true}];
+ assert.equal(checked(r,ss).ok,true,JSON.stringify(checked(r,ss)));
+ r.original_year=2015;assert.ok(checked(r,ss).reasons.includes('year_not_original_publication_witness'));
+});
+
+test('literal topic evidence cannot excuse invented author participation or unsupported adverse content notes',()=>{
+ const r=record();r.category='nonfiction';r.hook='Jane Example participated in museum conservation and map restoration work.';
+ // Existing evidence is literal, but it says nothing about the author doing that work.
+ const ss=sources().map(s=>({...s,text:s.text.replace('as an original novel','as an original nonfiction account').replace('The novel follows','The account follows')}));
+ r.evidence=r.evidence.filter(e=>e.field!=='category'&&e.field!=='summary');r.evidence.push({field:'category',url:publisher,quote:'as an original nonfiction account.'},{field:'summary',url:review,quote:'The account follows adult conservators repairing damaged maps in a museum.'});
+ assert.ok(checked(r,ss).reasons.includes('unsupported_author_participation'));
+ const badNotes=record();badNotes.content_flags=['The story includes incidental death, illness, and bereavement.'];
+ const noLoss=sources().map(s=>({...s,text:s.text.replace('An older colleague experiences illness.','An older colleague continues working.')}));
+ assert.ok(checked(badNotes,noLoss).reasons.includes('unsupported_content_note'));
+});
