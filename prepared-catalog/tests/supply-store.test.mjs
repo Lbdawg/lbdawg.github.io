@@ -34,9 +34,10 @@ for(const [name,change]of [['missing free confirmation',e=>delete e.WORKERS_FREE
 test('missing execution context or injected producer never fabricates a queue',async()=>{const s=setup();assert.deepEqual(await ensureSupply({env:s.env,producer:()=>output()}),{configured:false,state:'disabled'});assert.deepEqual(await ensureSupply({env:s.env,context:s.context}),{configured:false,state:'disabled'});assert.equal(s.writes(),0);s.sqlite.close();});
 test('identity normalization exactly matches client, including aliases and accents',()=>{for(const b of [book('Café: Déjà-vu!',{author:'José M. Smith',aliases:['CAFE deja vu','A Different Édition','']}),book('日本語',{author:'A. Writer'}),book('  Work & Life  ')])assert.deepEqual(identityKeys(b),bookIdentityKeys(b));});
 
-test('concurrent feed calls claim one global job and one producer invocation',async()=>{const s=setup();let calls=0,release;const paused=new Promise(r=>release=r);const producer=async args=>{calls++;assert.ok(args.signal instanceof AbortSignal);assert.equal(args.maxCandidates,16);await paused;return output([book()]);};
- const responses=await Promise.all(Array.from({length:12},()=>ensureSupply({...s,producer})));
+test('concurrent feed calls claim one global job, one producer invocation and one filter position',async()=>{const s=setup();let calls=0,release;const paused=new Promise(r=>release=r);const producer=async args=>{calls++;assert.ok(args.signal instanceof AbortSignal);assert.equal(args.maxCandidates,16);assert.equal(args.discoverySequence,0);await paused;return output([book()]);};
+ const responses=await Promise.all(Array.from({length:12},(_,i)=>ensureSupply({...s,filters:{category:i%2?'nonfiction':'fiction'},producer})));
  assert.equal(new Set(responses.map(x=>x.jobId)).size,1);assert.equal(calls,1);assert.equal(rows(s,'pt_supply_jobs_v1').length,1);
+ assert.equal(rows(s,'pt_supply_job_discovery_v1').length,1);assert.deepEqual(rows(s,'pt_supply_filter_cursors_v1').map(r=>[JSON.parse(r.filter_key),r.next_sequence]),[[['fiction','all','all','all'],1]]);
  release();await s.flush();const status=await getSupplyStatus(s);assert.equal(status.state,'ready_added');assert.equal(status.readyAdded,1);assert.equal(rows(s,'pt_prepared_books_v1').length,1);s.sqlite.close();});
 
 test('new source-supported records append stably, preserve qualified format and trusted review result',async()=>{const s=setup();s.seed(book('Earlier Book',{id:'earlier'}));
@@ -86,4 +87,55 @@ test('persistence batch rolls back identities and ready rows together if insert 
 test('subsequent successful jobs increment separate revision without changing base version',async()=>{const s=setup();await ensureSupply({...s,producer:async()=>output([book('First Added')])});await s.flush();await ensureSupply({...s,now:()=>1_016_000,producer:async()=>output([book('Second Added')])});await s.flush();assert.deepEqual(rows(s,'pt_prepared_books_v1').map(x=>[x.title,x.ordinal]),[['First Added',0],['Second Added',1]]);assert.equal(rows(s,'pt_supply_metadata_v1')[0].revision,2);assert.equal(rows(s,'pt_prepared_metadata_v1')[0].value,'fixed-base');s.sqlite.close();});
 
 
-test('persistent discovery sequence advances across jobs independently of personal history',async()=>{const s=setup(),sequences=[];const producer=async args=>{sequences.push(args.discoverySequence);return output();};await ensureSupply({...s,producer});await s.flush();await ensureSupply({...s,now:()=>1_016_000,producer,force:true});await s.flush();assert.deepEqual(sequences,[0,1]);s.sqlite.close();});
+test('discovery sequence persists per normalized explicit filters across interleaving, reloads and schema reapplication',async()=>{const s=setup(),sequences=[];let tick=1_000_000;
+ const producer=async args=>{sequences.push([args.filters.category,args.discoverySequence]);return output();};
+ const run=async(filters,ensure=ensureSupply)=>{await ensure({...s,env:{...s.env},filters,now:()=>tick,producer,force:true});await s.flush();tick+=16_000;};
+ await run({category:'fiction',seen:['private'],saved:['private'],cursor:'99'});
+ await run({category:'nonfiction'});
+ const assignments=rows(s,'pt_supply_job_discovery_v1'),cursors=rows(s,'pt_supply_filter_cursors_v1');
+ for(let i=0;i<2;i++)s.sqlite.exec(readFileSync(new URL('../worker/supply-schema.sql',import.meta.url),'utf8'));
+ assert.deepEqual(rows(s,'pt_supply_job_discovery_v1'),assignments);assert.deepEqual(rows(s,'pt_supply_filter_cursors_v1'),cursors);
+ const fresh=await import('../worker/supply-store.mjs?filter-cursor-reload');
+ await run(new URLSearchParams('category=fiction&format=all&decade=all&era=all&limit=1&cursor=4'),fresh.ensureSupply);
+ await run({category:'nonfiction',format:'',decade:'',era:''},fresh.ensureSupply);
+ assert.deepEqual(sequences,[['fiction',0],['nonfiction',0],['fiction',1],['nonfiction',1]]);
+ assert.deepEqual(rows(s,'pt_supply_filter_cursors_v1').map(r=>r.next_sequence),[2,2]);
+ assert.equal(rows(s,'pt_supply_job_discovery_v1').length,4);assert.doesNotMatch(JSON.stringify(rows(s,'pt_supply_filter_cursors_v1')),/private|cursor|limit|seen|saved/);s.sqlite.close();});
+
+test('category, format, decade and era each define independent exact discovery cursors',async()=>{const s=setup(),sequences=[];let tick=1_000_000;
+ const filters=[{}, {category:'fiction'}, {format:'standalone'}, {format:'series'}, {decade:'1930'}, {era:'early'}, {decade:'1930',era:'early'}, {}];
+ for(const filter of filters){await ensureSupply({...s,filters:filter,now:()=>tick,producer:async args=>{sequences.push(args.discoverySequence);return output();}});await s.flush();tick+=16_000;}
+ assert.deepEqual(sequences,[0,0,0,0,0,0,0,1]);assert.equal(rows(s,'pt_supply_filter_cursors_v1').length,7);s.sqlite.close();});
+
+test('legacy global jobs do not skip a new filter and discovery has no fixed four-page cap',async()=>{const s=setup(),sequences=[];let tick=1_000_000;
+ for(let i=0;i<100;i++)s.sqlite.prepare("INSERT INTO pt_supply_jobs_v1 VALUES(?,'held_no_ready',0,0,0,0,0,0)").run('legacy-'+i);
+ for(let i=0;i<7;i++){await ensureSupply({...s,filters:{category:'nonfiction',decade:'1930'},now:()=>tick,producer:async args=>{sequences.push(args.discoverySequence);return output();}});await s.flush();tick+=16_000;}
+ assert.deepEqual(sequences,[0,1,2,3,4,5,6]);assert.equal(rows(s,'pt_supply_jobs_v1').length,107);assert.equal(rows(s,'pt_supply_job_discovery_v1').length,7);s.sqlite.close();});
+
+test('claim and filter position roll back together when assignment storage fails',async()=>{const s=setup();let calls=0;const sequences=[];
+ const producer=async args=>{calls++;sequences.push(args.discoverySequence);return output();};
+ s.sqlite.exec("CREATE TRIGGER simulate_assignment_failure BEFORE INSERT ON pt_supply_job_discovery_v1 BEGIN SELECT RAISE(ABORT,'fixture failure'); END;");
+ assert.equal((await ensureSupply({...s,producer})).state,'failed');await s.flush();assert.equal(calls,0);
+ for(const table of ['pt_supply_lease_v1','pt_supply_jobs_v1','pt_supply_filter_cursors_v1','pt_supply_job_discovery_v1'])assert.equal(rows(s,table).length,0);
+ s.sqlite.exec('DROP TRIGGER simulate_assignment_failure');await ensureSupply({...s,producer});await s.flush();assert.deepEqual(sequences,[0]);s.sqlite.close();});
+
+test('failed sources consume only their claimed filter position and debounce losers consume none',async()=>{const s=setup(),sequences=[];
+ const producer=async args=>{sequences.push(args.discoverySequence);throw {category:'source_unavailable'};};
+ await ensureSupply({...s,producer});await s.flush();assert.equal((await getSupplyStatus(s)).state,'source_unavailable');
+ await ensureSupply({...s,producer,force:true});await s.flush();
+ await ensureSupply({...s,filters:{category:'nonfiction'},producer,force:true});await s.flush();
+ assert.deepEqual(rows(s,'pt_supply_filter_cursors_v1').map(r=>r.next_sequence),[1]);assert.equal(rows(s,'pt_supply_job_discovery_v1').length,1);
+ await ensureSupply({...s,now:()=>1_016_000,producer});await s.flush();assert.deepEqual(sequences,[0,1]);s.sqlite.close();});
+
+test('stale lease failure cannot reassign or advance discovery after replacement wins',async()=>{const s=setup(),sequences=[];let release;
+ const paused=new Promise(r=>release=r);
+ const first=await ensureSupply({...s,producer:async args=>{sequences.push(args.discoverySequence);await paused;throw {category:'source_unavailable'};}});
+ const firstAssignment=rows(s,'pt_supply_job_discovery_v1')[0];
+ const second=await ensureSupply({...s,now:()=>1_061_000,producer:async args=>{sequences.push(args.discoverySequence);return output([book('Replacement')]);}});
+ release();await s.flush();assert.notEqual(first.jobId,second.jobId);
+ assert.deepEqual(rows(s,'pt_supply_job_discovery_v1')[0],firstAssignment);assert.deepEqual(rows(s,'pt_supply_filter_cursors_v1').map(r=>r.next_sequence),[2]);
+ assert.equal((await getSupplyStatus({...s,jobId:first.jobId,now:()=>1_061_000})).state,'timed_out');
+ await ensureSupply({...s,now:()=>1_077_000,producer:async args=>{sequences.push(args.discoverySequence);return output();}});await s.flush();assert.deepEqual(sequences,[0,1,2]);s.sqlite.close();});
+
+
+test('canonical work identity prevents recycling across titles, editions and author variants',async()=>{const s=setup();s.seed(book('Initial title',{id:'initial',catalog_work_id:'openlibrary:OL123W'}));await ensureSupply({...s,producer:async()=>output([book('Different edition title',{author:'Different Author Rendering',catalog_work_id:'openlibrary:OL123W'}),book('Truly new work',{catalog_work_id:'openlibrary:OL456W'})])});await s.flush();assert.deepEqual(rows(s,'pt_prepared_books_v1').map(r=>r.title),['Initial title','Truly new work']);assert.equal((await getSupplyStatus(s)).readyAdded,1);assert.equal(JSON.parse(rows(s,'pt_prepared_books_v1')[1].record_json).catalog_work_id,'openlibrary:OL456W');s.sqlite.close();});
