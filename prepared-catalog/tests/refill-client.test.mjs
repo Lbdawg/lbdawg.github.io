@@ -177,3 +177,121 @@ test('stale queued DTO for an already completed job does not restart polling',as
  const feed=new PreparedFeed({...options,fetcher:async url=>{const path=new URL(url).pathname;if(path==='/api/feed'){reads++;return response(page(reads===1?[book(1)]:[book(2)],{configured:true,state:'queued',jobId:'same-job',retryAfterMs:1},reads===1?0:1));}if(path==='/api/supply'){polls++;return response({configured:true,state:'ready_added',jobId:'same-job',readyAdded:1});}return response({configured:true,state:'held_no_ready'});}});
  await feed.reset({});await feed.supplyTask;feed.next();await tick();assert.equal(polls,1);assert.equal(reads,2);assert.equal(feed.supplyPending,false);feed.dispose();
 });
+
+for(const state of ['held_no_ready','source_unavailable','quota_exhausted','timed_out','failed']){
+ test(`${state} can retry the same cursor on fresh demand after backoff, never automatically`,async()=>{
+  let posts=0,reads=0,added=false;
+  const feed=new PreparedFeed({...options,fetcher:async url=>{
+   if(new URL(url).pathname==='/api/feed'){reads++;return response(page(added?[book('fresh')]:[]));}
+   posts++;if(posts===1)return response({configured:true,state,jobId:'unsuccessful',retryAfterMs:35});
+   added=true;return response({configured:true,state:'ready_added',jobId:'new-job',readyAdded:1});
+  }});
+  await feed.reset({category:'fiction',decade:'2010'});await feed.supplyTask;
+  assert.equal(feed.cursor,'0');assert.equal(feed.supplyPending,false);
+  assert.deepEqual(await Promise.all(Array.from({length:10},()=>feed.requestMore())),Array(10).fill(false));
+  await feed.prefetch();feed.next();assert.equal(posts,1);assert.equal(reads,1);
+  await delay(50);await feed.prefetch();assert.equal(posts,1,'expiry and background prefetch cannot create demand');
+  assert.equal(await feed.requestMore(),true);assert.equal(posts,2);assert.equal(reads,2);
+  assert.equal(feed.next().id,'fresh');feed.dispose();
+ });
+}
+
+test('requestMore/retrySupply keep filters, delivered identities, seen and saved history; concurrent demand is bounded',async()=>{
+ const filters={category:'fiction',format:'standalone',decade:'2010',era:'contemporary'};
+ const saved=[book('saved',{format:'standalone'})],seen=new Set(['earlier']),calls=[];
+ let posts=0,release,entered=false;const gate=new Promise(resolve=>release=resolve);
+ const feed=new PreparedFeed({...options,seen:b=>seen.has(b.id)||saved.some(s=>s.id===b.id),fetcher:async(url,opts)=>{
+  calls.push({url,body:opts.body});
+  if(new URL(url).pathname==='/api/feed')return response(page(posts>1?[
+   book('delivered',{format:'standalone'}),book('alias',{title:'Renamed edition',aliases:['Test book delivered'],format:'standalone'}),
+   book('saved',{format:'standalone'}),book('earlier',{format:'standalone'}),book('fresh',{format:'standalone'})
+  ]:[book('delivered',{format:'standalone'})]));
+  posts++;if(posts===1)return response({configured:true,state:'held_no_ready',retryAfterMs:1});
+  entered=true;await gate;return response({configured:true,state:'ready_added',readyAdded:5,jobId:'retry-job'});
+ }});
+ await feed.reset(filters);await feed.supplyTask;assert.equal(feed.next().id,'delivered');
+ await delay(5);const delivered=feed.delivered,keys=feed.deliveredKeys;
+ const retry=feed.retrySupply();await until(()=>entered);
+ await Promise.all(Array.from({length:10},()=>feed.prefetch()));assert.equal(posts,2);
+ const concurrent=feed.requestMore();release();assert.equal(await retry,true);assert.equal(await concurrent,false);
+ assert.equal(feed.delivered,delivered);assert.equal(feed.deliveredKeys,keys);assert.deepEqual(feed.filters,filters);
+ assert.deepEqual(feed.queue.map(b=>b.id),['fresh']);assert.deepEqual([...seen],['earlier']);assert.deepEqual(saved,[book('saved',{format:'standalone'})]);
+ for(const call of calls.filter(c=>c.body))assert.deepEqual(JSON.parse(call.body),filters);
+ feed.dispose();assert.equal(await feed.requestMore(),false);assert.equal(posts,2);
+});
+
+test('a fresh-demand POST completing after a filter reset cannot cross the generation',async()=>{
+ let posts=0,resolvePost,signal,entered=false;
+ const feed=new PreparedFeed({...options,fetcher:async(url,opts)=>{
+  const u=new URL(url);if(u.pathname==='/api/feed')return response(page([],u.searchParams.get('category')==='nonfiction'?{configured:false,state:'disabled'}:{configured:true,state:'idle'}));
+  posts++;if(posts===1)return response({configured:true,state:'held_no_ready',retryAfterMs:1});
+  entered=true;signal=opts.signal;return new Promise(resolve=>resolvePost=resolve);
+ }});
+ await feed.reset({category:'fiction'});await feed.supplyTask;await delay(5);
+ const retry=feed.requestMore();await until(()=>entered);
+ await feed.reset({category:'nonfiction',era:'modern'});assert.equal(signal.aborted,true);
+ resolvePost(response({configured:true,state:'ready_added',readyAdded:3,jobId:'stale-retry'}));await retry;await tick();
+ assert.equal(posts,2);assert.equal(feed.replenishmentConfigured,false);assert.equal(feed.filters.category,'nonfiction');assert.equal(feed.filters.era,'modern');assert.deepEqual(feed.queue,[]);feed.dispose();
+});
+
+test('HTTP Retry-After is honored without JSON, including across filter resets',async()=>{
+ let posts=0;
+ const feed=new PreparedFeed({...options,fetcher:async url=>new URL(url).pathname==='/api/feed'?response(page([])):(posts++,{ok:false,status:429,headers:new Headers({'Retry-After':'60'}),json:()=>{throw Error('not JSON');}})});
+ await feed.reset({category:'fiction'});await feed.supplyTask;
+ assert.equal(feed.replenishment.state,'quota_exhausted');assert.equal(feed.replenishment.retryAfterMs,60000);
+ const retryAt=feed.supplyRetryAt;assert(retryAt>Date.now()+59000);
+ assert.equal(await feed.retrySupply(),false);await feed.reset({category:'nonfiction'});
+ assert.equal(feed.supplyRetryAt,retryAt);assert.equal(await feed.requestMore(),false);assert.equal(posts,1);feed.dispose();
+});
+
+test('fresh-demand retries still enforce response-body deadlines and stop without new automatic attempts',async()=>{
+ let posts=0;
+ const feed=new PreparedFeed({...options,timeoutMs:15,fetcher:async url=>{
+  if(new URL(url).pathname==='/api/feed')return response(page([]));
+  if(++posts===1)return response({configured:true,state:'source_unavailable',retryAfterMs:1});
+  return {ok:true,status:200,json:()=>new Promise(()=>{})};
+ }});
+ await feed.reset({});await feed.supplyTask;await delay(5);
+ assert.equal(await feed.requestMore(),true);assert.equal(feed.replenishment.state,'timed_out');assert.equal(feed.supplyPending,false);
+ await delay(20);await feed.prefetch();assert.equal(posts,2);feed.dispose();
+});
+
+test('rendered Find more books retries without resetting filters, saved books, seen identities or undo history',async()=>{
+ const require=createRequire(import.meta.url);let playwright;
+ try{playwright=require('playwright');}catch{playwright=require('/data/Developer/bookstream-test/node_modules/playwright');}
+ const browser=await playwright.chromium.launch({headless:true,args:['--no-sandbox']});
+ try{
+  const context=await browser.newContext({viewport:{width:1280,height:900}}),p=await context.newPage();
+  await p.clock.install();let posts=0,appended=false;const calls=[],errors=[];p.on('pageerror',e=>errors.push(e.message));
+  const old={title:'My Earlier Saved Book',author:'A. Person',note:'Keep me'},filters={category:'fiction',format:'standalone',decade:'2010',era:'contemporary'};
+  await context.addInitScript(({old,filters})=>localStorage.setItem('plot-twist.library.v2',JSON.stringify({saved:[old],seen:['old private history|reader'],filters})),{old,filters});
+  await p.route('https://plot.test/**',async route=>{
+   const req=route.request(),u=new URL(req.url());
+   if(u.pathname.startsWith('/api/')){
+    calls.push({path:u.pathname,body:req.postDataJSON(),query:Object.fromEntries(u.searchParams)});let data;
+    if(u.pathname==='/api/feed')data=page(appended?[book(1,{format:'standalone'}),book('new',{format:'standalone'})]:[book(1,{format:'standalone'})]);
+    else if(u.pathname==='/api/replenish'){posts++;if(posts===1)data={configured:true,state:'held_no_ready',jobId:'held-job',retryAfterMs:60000};else{appended=true;data={configured:true,state:'ready_added',jobId:'retry-job',readyAdded:1};}}
+    else throw Error('No poll expected');
+    await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data)});return;
+   }
+   const filename=u.pathname==='/'?'index.html':u.pathname.slice(1);
+   if(!['index.html','app.js','prepared-feed.mjs','config.js'].includes(filename)){await route.fulfill({status:404,body:'Not found'});return;}
+   await route.fulfill({status:200,contentType:filename.endsWith('.html')?'text/html':'text/javascript',body:await readFile(new URL('../ui/'+filename,import.meta.url),'utf8')});
+  });
+  await p.goto('https://plot.test/');await p.waitForFunction(()=>document.getElementById('book-title').textContent==='Test book 1'&&document.getElementById('network-status').textContent.includes('no ready books'));
+  await p.locator('#pass-button').click();assert.equal(await p.locator('#empty-reset').textContent(),'Find more books');assert.equal(await p.locator('#empty-reset').isEnabled(),true);
+  await p.locator('#empty-reset').click();assert.equal(posts,1);assert.equal(await p.locator('#empty-title').textContent(),'No reviewed match ready.');
+  assert.equal(await p.locator('#filters').evaluate(el=>el.classList.contains('open')),false);
+  await p.clock.fastForward(60001);assert.equal(posts,1,'cooldown expiry alone never starts source work');
+  await p.locator('#empty-reset').click();await p.waitForFunction(()=>document.getElementById('book-title').textContent==='Test book new');
+  assert.equal(posts,2);assert.equal(await p.locator('#saved-count').textContent(),'1');assert.equal(await p.locator('#undo-button').isEnabled(),true);
+  assert.equal(await p.locator('#decade').inputValue(),'2010');assert.equal(await p.locator('#era').inputValue(),'contemporary');assert.equal(await p.locator('[data-format="standalone"]').getAttribute('aria-pressed'),'true');
+  const stored=await p.evaluate(()=>JSON.parse(localStorage.getItem('plot-twist.library.v2')));
+  assert.deepEqual(stored.filters,filters);assert.deepEqual(stored.saved,[old]);assert(stored.seen.includes('old private history|reader'));assert(stored.seen.includes('test book 1|test author'));
+  for(const call of calls.filter(c=>c.path==='/api/replenish'))assert.deepEqual(call.body,filters);
+  assert(!JSON.stringify(calls).includes('private history'));assert.deepEqual(errors,[]);await context.close();
+ }finally{await browser.close();}
+});
+
+
+test('canonical work keys prevent an edition/author variant returning as a fresh card',async()=>{const feed=new PreparedFeed({...options,fetcher:async()=>response(page([book('original',{catalog_work_id:'openlibrary:OL123W'}),book('edition',{title:'Translated edition title',author:'Another author rendering',catalog_work_id:'openlibrary:OL123W'}),book('new',{catalog_work_id:'openlibrary:OL456W'})],{configured:false,state:'disabled'}))});await feed.reset();assert.equal(feed.queue.length,2);assert.equal(feed.next().id,'original');assert.equal(feed.next().id,'new');feed.dispose();});
