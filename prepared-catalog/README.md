@@ -9,7 +9,8 @@ This is a work-in-progress replacement for delivering raw catalog-search results
 - Each ready record has an original synopsis, a specific discovery hook, original-publication year, source citations, disclosed content notes and explicit format evidence/assessment.
 - Built a prepared SQLite database and JSON projection. The read-only API filters and pages these ready entries without querying an external catalog during a swipe.
 - Added a browser queue adapter with bounded fetch/body handling, snapshot fallback, duplicate/alias handling, client-side seen-state filtering and no behavior-based ranking.
-- Eighteen backend/queue tests pass. The actual prepared snapshot was checked across 315 category/format/date/era combinations.
+- The swipe interface is integrated with the prepared API and approved local snapshot for staging. It preserves existing saved/seen/filter state and URL-backed filters, shows actual synopses/hooks/citations/content notes, and visibly qualifies self-contained assessments.
+- Twenty-four backend/queue/rendered-UI tests pass, including 390px and 1280px layouts. The actual prepared snapshot was checked across 315 category/format/date/era combinations. The built public interface and default browser fetch were separately smoke-tested against the real local prepared API.
 
 ## Format semantics
 
@@ -17,11 +18,11 @@ This is a work-in-progress replacement for delivering raw catalog-search results
 
 ## Remaining before this can replace the live app
 
-1. Verify hosting-account access, workspace/project ownership and free-tier suitability. Sign-in is currently required; no new account, plan, domain or spending has been authorized through this code.
+1. Resolve the hosting-access/billing decision and verify deployment suitability. No hosting upgrade or spending has been authorized through this code.
 2. Deploy and test the prepared API/database against the actual hosting runtime. Local tests used Node 26; the deployment target is Node 24 with built-in SQLite and needs a real platform build test.
 3. Implement and configure the production ingestion/review/replenishment path. It must be triggered by low ready inventory, not a daily customer quota. This is **not implemented**: API responses explicitly say `replenishment.configured: false`.
-4. Wire the existing swipe interface to the prepared API and its reviewed offline snapshot, show hooks/citations/qualified format labels, and preserve its existing URL-backed filters and saved/seen state.
-5. Test actual rendered recommendations, filter coverage, source failure, exhausted inventories and low-buffer replenishment before promoting.
+4. Verify the staged UI/API integration on the actual hosting runtime. The local build copies UI files into public/ and regenerates the approved snapshot.
+5. Test real deployed filter coverage, source failure, exhausted inventories and the unfinished low-buffer replenishment path before promoting.
 
 The 35-book snapshot is groundwork, **not** an allegedly infinite feed or a substitute for the unfinished replenishment system. No raw/unapproved results are silently used to fill gaps.
 
@@ -33,7 +34,7 @@ npm test
 npm start
 ```
 
-The build compiles `data/source-index.json` and `data/pages/*.json` into `data/catalog.sqlite`. The database contains public book information only, not saved books, filters, credentials or user telemetry.
+The build compiles `data/source-index.json` and `data/pages/*.json` into `data/catalog.sqlite`, copies the staged UI runtime into public/, and regenerates the approved snapshot. The database contains public book information only, not saved books, filters, credentials or user telemetry. Browser tests require Playwright Chromium (`npx playwright install chromium`); the production app has no browser-automation dependency.
 
 API endpoints:
 

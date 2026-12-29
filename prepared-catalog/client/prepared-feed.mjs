@@ -5,7 +5,7 @@ export function bookIdentityKeys(book){
 }
 
 export class PreparedFeed {
-  constructor({endpoint,seen=()=>false,onState=()=>{},fetcher=fetch,snapshot=null,timeoutMs=6000}){
+  constructor({endpoint,seen=()=>false,onState=()=>{},fetcher=(...args)=>globalThis.fetch(...args),snapshot=null,timeoutMs=6000}){
     if(typeof endpoint!=='string'||!endpoint)throw new Error('Prepared catalog endpoint is required.');
     this.endpoint=endpoint;this.isSeen=seen;this.onState=onState;this.fetcher=fetcher;this.snapshot=snapshot;this.timeoutMs=timeoutMs;
     this.generation=0;this.queue=[];this.delivered=new Set();this.cursor='0';this.version=null;

@@ -1,5 +1,9 @@
 import {createServer} from 'node:http';
 import {PreparedCatalog,CatalogError} from './catalog.mjs';
+import {readFileSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
+const publicRoot=fileURLToPath(new URL('../public/',import.meta.url));
+const staticFiles=new Map([['/','index.html'],['/index.html','index.html'],['/app.js','app.js'],['/config.js','config.js'],['/prepared-feed.mjs','prepared-feed.mjs'],['/catalog-snapshot.json','catalog-snapshot.json']]);
 
 export function createCatalogServer({catalog,allowedOrigins=['https://lbdawg.github.io']}={}){
   return createServer((request,response)=>{
@@ -15,8 +19,14 @@ export function createCatalogServer({catalog,allowedOrigins=['https://lbdawg.git
     }
     if(request.method!=='GET'){response.statusCode=405;response.end(JSON.stringify({error:'Read-only prepared catalog endpoint.'}));return;}
     try{
-      if(!catalog)throw new CatalogError('Checked catalog not configured.',503);
       const url=new URL(request.url,'http://catalog.local');
+      if(staticFiles.has(url.pathname)){
+        const file=staticFiles.get(url.pathname);let data;
+        try{data=readFileSync(publicRoot+file);}catch{throw new CatalogError('Prepared interface has not been built.',503);}
+        response.setHeader('Content-Type',file.endsWith('.json')?'application/json; charset=utf-8':file.endsWith('.js')||file.endsWith('.mjs')?'text/javascript; charset=utf-8':'text/html; charset=utf-8');
+        response.setHeader('Cache-Control','no-cache');response.statusCode=200;response.end(data);return;
+      }
+      if(!catalog)throw new CatalogError('Checked catalog not configured.',503);
       let body;
       if(url.pathname==='/api/feed')body=catalog.query(url.searchParams);
       else if(url.pathname==='/api/coverage'||url.pathname==='/api/health')body={ok:true,...catalog.coverage()};
