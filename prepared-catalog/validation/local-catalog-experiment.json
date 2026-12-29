@@ -1,0 +1,44 @@
+{
+  "status": "experimental; not live; changed contract not yet accepted",
+  "browser_smoke": {
+    "state": "complete",
+    "hostedModelRequests": 0,
+    "crossOriginIsolated": false,
+    "wasmThreads": 1,
+    "loadMs": 2594,
+    "inferenceMs": 228,
+    "tokenCount": 51,
+    "externalRequests": [],
+    "errors": [],
+    "servedBytes": 119801253
+  },
+  "browser_caveat": "Chromium on development machine at mobile viewport, NOT an actual iPhone/Safari test; model assets served locally for portability testing.",
+  "live_catalog_experiment": {
+    "hostedInferenceRequests": 0,
+    "sourceRequestCount": 10,
+    "baselineTitleExclusions": 35,
+    "catalogOnlyMatches": [
+      {
+        "id": "catalog:OL16671669W",
+        "title": "Consider the fork",
+        "authors": [
+          "Bee Wilson"
+        ],
+        "confidence": "catalog_screened",
+        "excerptWords": 60,
+        "catalogYear": 2012,
+        "sourceWorkURL": "https://openlibrary.org/works/OL16671669W.json"
+      }
+    ],
+    "fullSourceReviewedNewRecords": 0,
+    "interpretation": "One new catalog-only candidate beyond the test baseline, not a full-book/content/right-clearance certification or sustained-yield proof."
+  },
+  "test_suite": {
+    "passed": 290,
+    "failed": 0,
+    "network_in_unit_suite": false
+  },
+  "live_app_changed": false,
+  "paid_services_enabled": false,
+  "raw_book_descriptions_or_model_weights_included": false
+}
