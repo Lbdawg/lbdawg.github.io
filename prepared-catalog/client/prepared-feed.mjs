@@ -1,7 +1,9 @@
 /* Prepared, source-reviewed book delivery. No catalog search or behavioral scoring here. */
 export function bookIdentityKeys(book){
   const plain=value=>String(value||'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
-  return [book.title,...(Array.isArray(book.aliases)?book.aliases:[])].map(title=>plain(title)+'|'+plain(book.author));
+  const keys=[book.title,...(Array.isArray(book.aliases)?book.aliases:[])].map(title=>plain(title)+'|'+plain(book.author));
+  if(typeof book.catalog_work_id==='string'&&/^openlibrary:OL\d+W$/.test(book.catalog_work_id))keys.push('work|'+book.catalog_work_id);
+  return keys;
 }
 const pending=state=>state==='queued'||state==='running';
 const count=value=>Number.isFinite(Number(value))?Math.max(0,Math.floor(Number(value))):0;
@@ -23,7 +25,7 @@ export class PreparedFeed {
     this.generation=0;this.queue=[];this.delivered=new Set();this.deliveredKeys=new Set();this.cursor='0';this.version=null;
     this.hasMore=true;this.busy=false;this.filters={category:'both',format:'all',decade:'all',era:'all'};
     this.controller=null;this.supplyController=null;this.supplyTask=null;this.disposed=false;this.error=null;
-    this.replenishmentConfigured=false;this.replenishment=supplyDTO(null);this.supplyAttempts=new Set();this.finishedJobs=new Set();this.versionRestarts=0;
+    this.replenishmentConfigured=false;this.replenishment=supplyDTO(null);this.supplyAttempts=new Set();this.finishedJobs=new Set();this.versionRestarts=0;this.supplyRetryAt=0;
   }
   get supplyPending(){return this.replenishmentConfigured&&pending(this.replenishment.state);}
   emit(state,extra={}){if(!this.disposed)this.onState({state,ready:this.queue.length,replenishmentConfigured:this.replenishmentConfigured,replenishment:{...this.replenishment},supplyPending:this.supplyPending,...extra});}
@@ -68,6 +70,19 @@ export class PreparedFeed {
     if(this.queue.length<12)void this.prefetch();
     return book;
   }
+  // Explicit fresh demand only. Never reset filters, delivered identities or local history.
+  async requestMore(){
+    if(this.disposed)return false;
+    if(this.busy||this.supplyTask){await this.supplyTask;return false;}
+    if(this.hasMore){await this.prefetch();return true;}
+    return this.retrySupply();
+  }
+  async retrySupply(){
+    if(this.disposed||this.busy||this.supplyTask||!this.replenishmentConfigured||Date.now()<this.supplyRetryAt)return false;
+    const task=this.ensureSupply({freshDemand:true});
+    if(!task)return false;
+    await task;return true;
+  }
   async request(url,controller,options={},deadlineMs=this.timeoutMs){
     if(controller.signal.aborted)throw new Error('Request cancelled');
     let timer,stop;
@@ -86,7 +101,11 @@ export class PreparedFeed {
     if(dto.configured&&pending(dto.state)&&this.finishedJobs.has(dto.jobId))return;
     this.replenishment=dto;this.replenishmentConfigured=dto.configured;
     // A terminal result for this cursor must not silently start another job.
-    if(this.replenishmentConfigured&&!pending(this.replenishment.state)&&this.replenishment.state!=='idle'&&this.replenishment.state!=='ready_added')this.supplyAttempts.add(this.cursor);
+    if(this.replenishmentConfigured&&!pending(dto.state)&&dto.state!=='idle'&&dto.state!=='ready_added'){
+      this.supplyAttempts.add(this.cursor);
+      // No timer starts new work. This timestamp only gates a future user request.
+      this.supplyRetryAt=Math.max(this.supplyRetryAt,Date.now()+Math.max(1,dto.retryAfterMs??this.pollIntervalMs));
+    }
   }
   async prefetch({append=false}={}){
     if(this.disposed||this.busy)return;
@@ -112,20 +131,30 @@ export class PreparedFeed {
     }catch(error){if(generation===this.generation){this.error=error.message;this.emit(this.queue.length?'ready_with_source_error':'source_unavailable',{error:this.error});}}
     finally{if(generation===this.generation){this.busy=false;this.controller=null;this.ensureSupply();this.emit(this.error?(this.queue.length?'ready_with_source_error':'source_unavailable'):this.queue.length?'ready':this.supplyPending?'preparing_supply':'no_prepared_matches');}}
   }
-  ensureSupply(){
+  ensureSupply({freshDemand=false}={}){
     if(this.disposed||this.busy||this.supplyTask||!this.replenishmentConfigured)return;
     const job=pending(this.replenishment.state)?this.replenishment.jobId:null;
     // A pending DTO without an id cannot be polled; don't leave the UI finding forever.
-    if(!job&&pending(this.replenishment.state)){this.replenishment={...this.replenishment,state:'failed'};this.supplyAttempts.add(this.cursor);this.emit('failed');return;}
-    if(!job&&(this.hasMore||this.queue.length>=12||this.supplyAttempts.has(this.cursor)))return;
+    if(!job&&pending(this.replenishment.state)){this.acceptSupply({...this.replenishment,state:'failed'});this.emit('failed');return;}
+    if(!job&&(this.hasMore||this.queue.length>=12||Date.now()<this.supplyRetryAt||(!freshDemand&&this.supplyAttempts.has(this.cursor))))return;
     this.supplyAttempts.add(this.cursor);
     const generation=this.generation,controller=new AbortController();this.supplyController=controller;
     this.replenishment={...this.replenishment,state:job?this.replenishment.state:'queued',readyAdded:0,heldCount:0};this.emit('preparing_supply');
     this.supplyTask=this.runSupply(job,generation,controller).finally(()=>{if(generation===this.generation){this.supplyTask=null;this.supplyController=null;this.emit(this.queue.length?'ready':this.replenishment.state);if(this.supplyPending)this.ensureSupply();}});
+    return this.supplyTask;
   }
   async wait(ms,signal){
     if(signal.aborted)throw new Error('Request cancelled');
     await new Promise((resolve,reject)=>{const stop=()=>{clearTimeout(timer);reject(new Error('Request cancelled'));};const timer=setTimeout(()=>{signal.removeEventListener('abort',stop);resolve();},ms);signal.addEventListener('abort',stop,{once:true});});
+  }
+  supplyHTTPError(response){
+    const error=new Error(response.status===429?'quota_exhausted':'source_unavailable');
+    const value=response.headers?.get?.('Retry-After');
+    if(value!==null&&value!==undefined){
+      const ms=/^\d+(?:\.\d+)?$/.test(value)?Number(value)*1000:Date.parse(value)-Date.now();
+      if(Number.isFinite(ms))error.retryAfterMs=Math.max(0,ms);
+    }
+    return error;
   }
   async runSupply(job,generation,controller){
     const deadline=Date.now()+this.pollBudgetMs;
@@ -136,7 +165,7 @@ export class PreparedFeed {
         const result=await this.request(this.sibling('replenish'),controller,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(this.filters)},deadline-Date.now());
         if(generation!==this.generation)return;
         if([404,405,501].includes(result.response.status)){this.acceptSupply({configured:false,state:'disabled'});return;}
-        if(!result.response.ok)throw new Error(result.response.status===429?'quota_exhausted':'source_unavailable');
+        if(!result.response.ok)throw this.supplyHTTPError(result.response);
         dto=supplyDTO(result.data.replenishment||result.data);
         // A global lease can briefly return the success we already consumed.
         // Honor its cooldown, then request new work instead of freezing this cursor.
@@ -146,7 +175,8 @@ export class PreparedFeed {
           if(generation!==this.generation)return;
           if(Date.now()>=deadline)throw new Error('timed_out');
           const retried=await this.request(this.sibling('replenish'),controller,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(this.filters)},deadline-Date.now());
-          if(!retried.response.ok)throw new Error(retried.response.status===429?'quota_exhausted':'source_unavailable');
+          if(generation!==this.generation)return;
+          if(!retried.response.ok)throw this.supplyHTTPError(retried.response);
           dto=supplyDTO(retried.data.replenishment||retried.data);
         }
         this.acceptSupply(dto);this.emit(dto.state);
@@ -160,7 +190,7 @@ export class PreparedFeed {
         const result=await this.request(this.sibling('supply')+'?'+new URLSearchParams({jobId:dto.jobId}),controller,{},deadline-Date.now());
         if(generation!==this.generation)return;
         if([404,405,501].includes(result.response.status)){this.acceptSupply({configured:false,state:'disabled'});return;}
-        if(!result.response.ok)throw new Error(result.response.status===429?'quota_exhausted':'source_unavailable');
+        if(!result.response.ok)throw this.supplyHTTPError(result.response);
         dto=supplyDTO(result.data.replenishment||result.data);this.acceptSupply(dto);this.emit(dto.state);
       }
       if(generation!==this.generation)return;
@@ -174,7 +204,7 @@ export class PreparedFeed {
       if(generation!==this.generation)return;
       if(this.replenishment.jobId||job)this.finishedJobs.add(this.replenishment.jobId||job);
       const state=/timed out|timed_out/i.test(error.message)?'timed_out':['quota_exhausted','failed'].includes(error.message)?error.message:'source_unavailable';
-      this.replenishment={...this.replenishment,state,readyAdded:0};this.emit(state);
+      this.acceptSupply({...this.replenishment,state,readyAdded:0,...(error.retryAfterMs!==undefined?{retryAfterMs:error.retryAfterMs}:{})});this.emit(state);
     }
   }
 }
