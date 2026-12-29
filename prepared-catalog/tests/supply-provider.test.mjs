@@ -15,7 +15,7 @@ function record(){return {title,author,original_year:2014,category:'fiction',for
  ]};}
 const sources=()=>[{url:publisher,text,type:'publisher',fetched:true},{url:review,text,type:'review',fetched:true}];
 const proposal={candidates:[{title,author,source_urls:[publisher,review]}]};
-function setup({r=record(),proposalValue=proposal,source=text,fetchOverride,aiOverride}={}){const calls=[],fetchCalls=[];const env={WORKERS_FREE_CONFIRMED:'true',AI:{async run(model,input){calls.push({model,input});return aiOverride?aiOverride(model,input,calls.length):{response:JSON.stringify(calls.length===1?proposalValue:{records:[r]})};}}};const fetcher=async(url,options)=>{fetchCalls.push({url,options});if(fetchOverride)return fetchOverride(url,options);return new Response(`<html><nav>unrelated dragons</nav><main>${source}</main><footer>other books</footer></html>`,{headers:{'content-type':'text/html'}});};return {env,fetcher,calls,fetchCalls};}
+function setup({r=record(),proposalValue=proposal,source=text,fetchOverride,aiOverride}={}){const calls=[],fetchCalls=[];const env={WORKERS_FREE_CONFIRMED:'true',AI:{async run(model,input){calls.push({model,input});return aiOverride?aiOverride(model,input,calls.length):{response:JSON.stringify(calls.length===1?proposalValue:{records:[r]})};}}};const fetcher=async(url,options)=>{fetchCalls.push({url,options});if(fetchOverride)return fetchOverride(url,options);return new Response(`<html><nav>unrelated dragons</nav><main>${source}</main><footer>other books</footer></html>`,{headers:{'content-type':'text/html'}});};return {env,fetcher,calls,fetchCalls,sourcePermission:()=>true};}
 function checked(r=record(),ss=sources()){return validateReviewedResult(r,{candidate:{title,author},sources:ss,currentYear:2026});}
 
 test('static documented included-free model cannot be overridden or routed through a gateway',async()=>{assert.equal(MODEL,'@cf/meta/llama-3.3-70b-instruct-fp8-fast');const s=setup();s.env.MODEL='@cf/zai-org/glm-5.3';s.env.AI_MODEL='@cf/moonshotai/kimi-k2.6';s.env.AI_GATEWAY='must-not-be-used';const run=s.env.AI.run;s.env.AI.run=function(...args){assert.equal(args.length,2);assert.equal(args[0],'@cf/meta/llama-3.3-70b-instruct-fp8-fast');assert.deepEqual(Object.keys(args[1]).sort(),['max_tokens','messages','stream','temperature']);return run(...args);};const out=await produceReviewedCandidates(s);assert.equal(out.readyRecords.length,1,JSON.stringify(out));assert.equal(s.calls.length,2);});
@@ -89,4 +89,9 @@ test('literal topic evidence cannot excuse invented author participation or unsu
  const badNotes=record();badNotes.content_flags=['The story includes incidental death, illness, and bereavement.'];
  const noLoss=sources().map(s=>({...s,text:s.text.replace('An older colleague experiences illness.','An older colleague continues working.')}));
  assert.ok(checked(badNotes,noLoss).reasons.includes('unsupported_content_note'));
+});
+
+
+test('production source permission gate blocks unlicensed review automation before any review fetch',async()=>{
+ const s=setup();delete s.sourcePermission;const out=await produceReviewedCandidates(s);assert.equal(out.readyRecords.length,0);assert.equal(s.fetchCalls.length,0);assert.ok(out.holds.every(h=>h.reason==='source_permission_unconfirmed'));
 });

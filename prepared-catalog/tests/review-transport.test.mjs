@@ -175,3 +175,10 @@ test('valid IDs do not pretend to establish entailment for invented hook or cont
   // Provenance is valid but claims are unsupported. The transport does not
   // judge meaning; downstream review/manual negative-fixture checks are needed.
 });
+
+test('book-prefixed IDs cannot select another candidate’s otherwise valid source segment',()=>{
+ const a=buildReviewTransport(candidate,sources(),{idPrefix:'b0_'}),b=buildReviewTransport(candidate,sources(),{idPrefix:'b1_'});
+ assert.equal(a.payload.sources[0].id,'b0_s0');assert.equal(b.payload.sources[0].id,'b1_s0');
+ assert.deepEqual(a.resolve({evidence:[{field:'summary',source_id:'b1_s1',segment:0}]}).evidence,[bad]);
+ assert.ok(b.resolve({evidence:[{field:'summary',source_id:'b1_s1',segment:0}]}).evidence[0].quote.length>0);
+});
