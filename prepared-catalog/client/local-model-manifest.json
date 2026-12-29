@@ -1,0 +1,27 @@
+{
+  "status": "experimental; model runtime not wired into the live app",
+  "purpose": "Local fixed-profile source-text classification, not generation or behavior learning",
+  "model": "Xenova/nli-deberta-v3-xsmall",
+  "revision": "2a4f614a701367a02d51389039afc998faeda637",
+  "dtype": "q8",
+  "quantized_model_bytes": 87246587,
+  "upstream_model": "cross-encoder/nli-deberta-v3-xsmall",
+  "upstream_revision": "a150876415327c80daeff35ca6f68f5ed8cf5c24",
+  "upstream_declared_license": "Apache-2.0",
+  "conversion_model_card": "https://huggingface.co/Xenova/nli-deberta-v3-xsmall/raw/2a4f614a701367a02d51389039afc998faeda637/README.md",
+  "upstream_model_card": "https://huggingface.co/cross-encoder/nli-deberta-v3-xsmall/raw/a150876415327c80daeff35ca6f68f5ed8cf5c24/README.md",
+  "conversion_license_note": "Card identifies the ONNX conversion of the upstream model; no separate license tag. Preserve upstream license/notices and conversion provenance. No weights bundled or rehosted here.",
+  "prototype_library": "@huggingface/transformers@3.8.1",
+  "prototype_browser_bundle": "dist/transformers.js (self-contained)",
+  "prototype_backend": "WASM single thread; cross-origin isolation not required in the Chromium smoke test",
+  "measured_cold_asset_bytes_local_server": 119801253,
+  "initial_download_disclosure_required": true,
+  "hosted_inference_requests": 0,
+  "public_rollout": false,
+  "limitations": [
+    "Not a full-book content verifier or an independent-review source",
+    "NLI scores are not calibrated probabilities of hidden content",
+    "Only Chromium browser portability smoke-tested, not iPhone/Safari compatibility",
+    "Catalog excerpt/screening presentation is not a drop-in replacement for the existing source-reviewed synopsis contract"
+  ]
+}
