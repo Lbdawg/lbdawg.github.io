@@ -12,7 +12,9 @@ export function isSupplyConfigured(env){
 }
 export function identityKeys(book){
   const plain=value=>String(value||'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
-  return [book.title,...(Array.isArray(book.aliases)?book.aliases:[])].map(title=>plain(title)+'|'+plain(book.author));
+  const keys=[book.title,...(Array.isArray(book.aliases)?book.aliases:[])].map(title=>plain(title)+'|'+plain(book.author));
+  if(typeof book.catalog_work_id==='string'&&/^openlibrary:OL\d+W$/.test(book.catalog_work_id))keys.push('work|'+book.catalog_work_id);
+  return keys;
 }
 function stmt(db,sql,...values){return db.prepare(sql).bind(...values);}
 function cleanFilters(filters){
@@ -57,15 +59,27 @@ export async function ensureSupply({env,filters,context,force=false,producer,now
       if(Number(count.count)>=48)return {configured:true,state:'inventory_sufficient'};
     }
     const id=crypto.randomUUID();
-    // D1 batch is transactional. Only the winning global lease can create its job.
+    // Key only normalized explicit choices, never history, pagination or derived years.
+    const filterKey=JSON.stringify([f.category,f.format,f.decade,f.era]);
+    // D1 batch is transactional. Only the winning global lease can create its job
+    // and consume exactly one durable discovery position for these explicit filters.
     await db.batch([
       stmt(db,`INSERT INTO pt_supply_lease_v1(singleton,job_id,lease_until,next_allowed_at) VALUES(1,?,?,?)
         ON CONFLICT(singleton) DO UPDATE SET job_id=excluded.job_id,lease_until=excluded.lease_until,next_allowed_at=excluded.next_allowed_at
         WHERE pt_supply_lease_v1.lease_until<=? AND pt_supply_lease_v1.next_allowed_at<=?`,id,time+LEASE_MS,time+DEBOUNCE_MS,time,time),
       stmt(db,`UPDATE pt_supply_jobs_v1 SET state='timed_out',updated_at=?,retry_at=0 WHERE state IN ('queued','running') AND lease_until<=? AND ${ACTIVE}`,time,time,id,time),
-      stmt(db,`INSERT INTO pt_supply_jobs_v1(id,state,created_at,updated_at,lease_until) SELECT ?,'queued',?,?,? WHERE ${ACTIVE}`,id,time,time,time+LEASE_MS,id,time)
+      stmt(db,`INSERT INTO pt_supply_jobs_v1(id,state,created_at,updated_at,lease_until) SELECT ?,'queued',?,?,? WHERE ${ACTIVE}`,id,time,time,time+LEASE_MS,id,time),
+      stmt(db,`INSERT OR IGNORE INTO pt_supply_filter_cursors_v1(filter_key,next_sequence)
+        SELECT ?,0 WHERE ${ACTIVE} AND EXISTS(SELECT 1 FROM pt_supply_jobs_v1 WHERE id=? AND state='queued')`,filterKey,id,time,id),
+      stmt(db,`INSERT INTO pt_supply_job_discovery_v1(job_id,filter_key,discovery_sequence)
+        SELECT ?,filter_key,next_sequence FROM pt_supply_filter_cursors_v1 WHERE filter_key=? AND ${ACTIVE}
+        AND EXISTS(SELECT 1 FROM pt_supply_jobs_v1 WHERE id=? AND state='queued')
+        AND NOT EXISTS(SELECT 1 FROM pt_supply_job_discovery_v1 WHERE job_id=?)`,id,filterKey,id,time,id,id),
+      stmt(db,`UPDATE pt_supply_filter_cursors_v1 SET next_sequence=next_sequence+1 WHERE filter_key=? AND ${ACTIVE}
+        AND EXISTS(SELECT 1 FROM pt_supply_job_discovery_v1 WHERE job_id=? AND filter_key=? AND discovery_sequence=next_sequence)`,filterKey,id,time,id,filterKey)
     ]);
-    const claimed=await stmt(db,'SELECT *,rowid AS discovery_sequence FROM pt_supply_jobs_v1 WHERE id=?',id).first();
+    const claimed=await stmt(db,`SELECT j.*,d.discovery_sequence FROM pt_supply_jobs_v1 j
+      JOIN pt_supply_job_discovery_v1 d ON d.job_id=j.id WHERE j.id=?`,id).first();
     if(!claimed){
       const lease=await db.prepare('SELECT job_id,lease_until,next_allowed_at FROM pt_supply_lease_v1 WHERE singleton=1').first();
       const status=await getSupplyStatus({env,jobId:lease?.job_id,now});
@@ -73,7 +87,7 @@ export async function ensureSupply({env,filters,context,force=false,producer,now
       return status;
     }
     // Rejections are consumed; waitUntil owns completion after the response returns.
-    const work=runJob({env,filters:f,producer,id,now,discoverySequence:Math.max(0,Number(claimed.discovery_sequence||1)-1)}).catch(()=>finishFailure(db,id,'failed',now()).catch(()=>{}));
+    const work=runJob({env,filters:f,producer,id,now,discoverySequence:Number(claimed.discovery_sequence)}).catch(()=>finishFailure(db,id,'failed',now()).catch(()=>{}));
     try{context.waitUntil(work);}catch{await finishFailure(db,id,'failed',now());return {configured:true,state:'failed',jobId:id};}
     return dto(claimed,time);
   }catch{return {configured:true,state:'failed'};}
@@ -127,7 +141,7 @@ function readyProjection(raw){
   const format_assessment=raw.format_assessment==null?null:assessment(raw.format_assessment);
   if(raw.format_assessment!=null&&!format_assessment)return null;
   const record={title,author,original_year:raw.original_year,category:raw.category,format:raw.format,summary,hook,source_urls,
-    aliases:strings(raw.aliases,20,300),topics:strings(raw.topics),content_flags:strings(raw.content_flags),confidence:'supported',
+    ...(typeof raw.catalog_work_id==='string'&&/^openlibrary:OL\d+W$/.test(raw.catalog_work_id)?{catalog_work_id:raw.catalog_work_id}:{}),aliases:strings(raw.aliases,20,300),topics:strings(raw.topics),content_flags:strings(raw.content_flags),confidence:'supported',
     format_evidence,...(format_assessment?{format_assessment}:{}),
     series_name:raw.format==='series'?text(raw.series_name,300):null,volume:raw.format==='series'?raw.volume:null,
     format_label:raw.format==='series'?`Series: book ${raw.volume}`:raw.format==='standalone'?'Standalone (explicit source evidence)':format_assessment?'Self-contained (editorial assessment)':'Format unconfirmed',
@@ -142,7 +156,7 @@ async function stableId(prefix,book){
   return prefix+Array.from(new Uint8Array(bytes)).map(x=>x.toString(16).padStart(2,'0')).join('').slice(0,24);
 }
 async function existingTitles(db){
-  const ready=await db.prepare(`SELECT title,author,record_json FROM pt_prepared_books_v1 ORDER BY ordinal DESC LIMIT ${EXISTING_LIMIT}`).all();
+  const ready=await db.prepare(`SELECT title,author,record_json FROM pt_prepared_books_v1 ORDER BY CASE WHEN id LIKE 'supply-%' THEN 1 ELSE 0 END,ordinal DESC LIMIT ${EXISTING_LIMIT}`).all();
   const held=await db.prepare(`SELECT title,author,aliases_json FROM pt_supply_holds_v1 ORDER BY created_at DESC LIMIT ${EXISTING_LIMIT}`).all();
   return [...ready.results.map(row=>{let record={};try{record=JSON.parse(row.record_json);}catch{}
     return {title:row.title,author:row.author,aliases:strings(record.aliases,20,300),status:'ready'};}),
@@ -150,7 +164,7 @@ async function existingTitles(db){
       return {title:row.title,author:row.author,aliases:strings(aliases,20,300),status:'held'};})];
 }
 const HOLD_REASONS=new Set([
-  'review_not_available','invalid_ready_record','known_excluded_work','duplicate','unsafe_or_insufficient_source_urls','insufficient_distinct_sources',
+  'source_permission_unconfirmed','review_not_available','invalid_ready_record','known_excluded_work','duplicate','unsafe_or_insufficient_source_urls','insufficient_distinct_sources',
   'unsafe_source_url','unsafe_source_redirect','source_rate_limited','source_inaccessible','source_content_type','source_too_large',
   'source_body_unavailable','source_paywalled','source_identity_or_evidence_missing','source_prompt_injection','insufficient_actual_sources',
   'review_missing_or_ambiguous','deadline_exceeded','free_quota_exhausted','provider_unavailable','invalid_model_output',
