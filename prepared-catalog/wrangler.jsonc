@@ -5,5 +5,8 @@
   "compatibility_date": "2026-12-01",
   "workers_dev": true,
   "assets": {"directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*"]},
-  "vars": {"ALLOWED_ORIGINS": "https://lbdawg.github.io"}
+  // Supply deliberately remains off until existing-account Free eligibility,
+  // actual D1/AI bindings, CPU, latency and evidence yield have been verified.
+  // Add the real CATALOG_DB binding and AI binding only after authorized access.
+  "vars": {"ALLOWED_ORIGINS": "https://lbdawg.github.io", "SUPPLY_ENABLED": "false", "WORKERS_FREE_CONFIRMED": "false"}
 }
