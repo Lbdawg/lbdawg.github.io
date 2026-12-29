@@ -1,5 +1,6 @@
 /* Persistent, on-demand free-tier supply coordination. No provider or user-history access. */
 import {parseFilters} from '../server/filters.mjs';
+import {isCatalogRecordURL} from './supply-policy.mjs';
 
 const LEASE_MS=60_000, PRODUCER_MS=25_000, DEBOUNCE_MS=5_000, BACKOFF_MS=15_000;
 const MAX_READY=16, MAX_HOLDS=16, EXISTING_LIMIT=512;
@@ -64,7 +65,7 @@ export async function ensureSupply({env,filters,context,force=false,producer,now
       stmt(db,`UPDATE pt_supply_jobs_v1 SET state='timed_out',updated_at=?,retry_at=0 WHERE state IN ('queued','running') AND lease_until<=? AND ${ACTIVE}`,time,time,id,time),
       stmt(db,`INSERT INTO pt_supply_jobs_v1(id,state,created_at,updated_at,lease_until) SELECT ?,'queued',?,?,? WHERE ${ACTIVE}`,id,time,time,time+LEASE_MS,id,time)
     ]);
-    const claimed=await stmt(db,'SELECT * FROM pt_supply_jobs_v1 WHERE id=?',id).first();
+    const claimed=await stmt(db,'SELECT *,rowid AS discovery_sequence FROM pt_supply_jobs_v1 WHERE id=?',id).first();
     if(!claimed){
       const lease=await db.prepare('SELECT job_id,lease_until,next_allowed_at FROM pt_supply_lease_v1 WHERE singleton=1').first();
       const status=await getSupplyStatus({env,jobId:lease?.job_id,now});
@@ -72,7 +73,7 @@ export async function ensureSupply({env,filters,context,force=false,producer,now
       return status;
     }
     // Rejections are consumed; waitUntil owns completion after the response returns.
-    const work=runJob({env,filters:f,producer,id,now}).catch(()=>finishFailure(db,id,'failed',now()).catch(()=>{}));
+    const work=runJob({env,filters:f,producer,id,now,discoverySequence:Math.max(0,Number(claimed.discovery_sequence||1)-1)}).catch(()=>finishFailure(db,id,'failed',now()).catch(()=>{}));
     try{context.waitUntil(work);}catch{await finishFailure(db,id,'failed',now());return {configured:true,state:'failed',jobId:id};}
     return dto(claimed,time);
   }catch{return {configured:true,state:'failed'};}
@@ -83,7 +84,7 @@ function strings(value,maxItems=24,maxLength=200){return Array.isArray(value)?va
 function publicURL(value){
   try{const url=new URL(value);if(url.protocol!=='https:'||url.username||url.password)return null;
     // Do not retain fragments, signed queries or credential-bearing source URLs.
-    return url.origin+url.pathname;
+    return isCatalogRecordURL(url.href)?url.href:url.origin+url.pathname;
   }catch{return null;}
 }
 function sources(value){
@@ -149,7 +150,7 @@ async function existingTitles(db){
       return {title:row.title,author:row.author,aliases:strings(aliases,20,300),status:'held'};})];
 }
 const HOLD_REASONS=new Set([
-  'invalid_ready_record','known_excluded_work','duplicate','unsafe_or_insufficient_source_urls','insufficient_distinct_sources',
+  'review_not_available','invalid_ready_record','known_excluded_work','duplicate','unsafe_or_insufficient_source_urls','insufficient_distinct_sources',
   'unsafe_source_url','unsafe_source_redirect','source_rate_limited','source_inaccessible','source_content_type','source_too_large',
   'source_body_unavailable','source_paywalled','source_identity_or_evidence_missing','source_prompt_injection','insufficient_actual_sources',
   'review_missing_or_ambiguous','deadline_exceeded','free_quota_exhausted','provider_unavailable','invalid_model_output',
@@ -180,7 +181,7 @@ async function finishFailure(db,id,state,time){
     stmt(db,'UPDATE pt_supply_lease_v1 SET lease_until=?,next_allowed_at=? WHERE singleton=1 AND job_id=? AND lease_until>?',time,retry,id,time)
   ]);
 }
-async function runJob({env,filters,producer,id,now}){
+async function runJob({env,filters,producer,id,now,discoverySequence}){
   const db=env.CATALOG_DB,time=now();
   const started=await stmt(db,`UPDATE pt_supply_jobs_v1 SET state='running',updated_at=? WHERE id=? AND ${ACTIVE}`,time,id,id,time).run();
   if(started.meta?.changes===0)return;
@@ -189,7 +190,7 @@ async function runJob({env,filters,producer,id,now}){
   const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject({category:'timed_out'});},PRODUCER_MS);});
   let output;
   try{
-    output=await Promise.race([Promise.resolve().then(()=>producer({env,filters,existingTitles:titles,deadlineMs:PRODUCER_MS,signal:controller.signal,maxCandidates:MAX_READY})),timeout]);
+    output=await Promise.race([Promise.resolve().then(()=>producer({env,filters,existingTitles:titles,deadlineMs:PRODUCER_MS,signal:controller.signal,maxCandidates:MAX_READY,discoverySequence})),timeout]);
   }catch(error){await finishFailure(db,id,errorState(error),now());return;}
   finally{clearTimeout(timer);}
   if(!output||typeof output!=='object'){await finishFailure(db,id,'failed',now());return;}
@@ -201,7 +202,7 @@ async function runJob({env,filters,producer,id,now}){
   }
   holds.push(...(Array.isArray(output.holds)?output.holds:[]).slice(0,MAX_HOLDS));
   let category=output.errorCategory;
-  if(category==='no_supported_candidates'&&holds.length&&holds.every(hold=>holdReasons(hold).every(reason=>/^(?:source_|unsafe_source|insufficient_actual_sources|insufficient_distinct_sources)/.test(reason))))category='source_unavailable';
+  if(category==='no_supported_candidates'&&holds.length&&holds.every(hold=>holdReasons(hold).every(reason=>/^(?:source_|unsafe_source|insufficient_actual_sources|insufficient_distinct_sources|review_not_available)/.test(reason))))category='source_unavailable';
   await persistResult({db,id,records,holds:holds.slice(0,MAX_HOLDS),category,now});
 }
 async function persistResult({db,id,records,holds,category,now}){

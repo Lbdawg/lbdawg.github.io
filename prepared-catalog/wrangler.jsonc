@@ -1,12 +1,31 @@
 {
-  "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "plot-twist-prepared",
-  "main": "worker/index.mjs",
-  "compatibility_date": "2026-12-01",
-  "workers_dev": true,
-  "assets": {"directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*"]},
-  // Supply deliberately remains off until existing-account Free eligibility,
-  // actual D1/AI bindings, CPU, latency and evidence yield have been verified.
-  // Add the real CATALOG_DB binding and AI binding only after authorized access.
-  "vars": {"ALLOWED_ORIGINS": "https://lbdawg.github.io", "SUPPLY_ENABLED": "false", "WORKERS_FREE_CONFIRMED": "false"}
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "plot-twist-prepared",
+	"main": "worker/index.mjs",
+	"compatibility_date": "2026-12-01",
+	"workers_dev": false,
+	"assets": {
+		"directory": "./public",
+		"binding": "ASSETS",
+		"run_worker_first": [
+			"/api/*"
+		]
+	},
+	// Existing-account Workers Free confirmed in dashboard; no paid plan or gateway.
+	// Public route paused: real refill quality/yield has NOT passed promotion gates.
+	"account_id": "fc29fef0b37210e77625293b30691086",
+	"ai": {"binding": "AI"},
+	"vars": {
+		"ALLOWED_ORIGINS": "https://lbdawg.github.io",
+		"SUPPLY_ENABLED": "false",
+		"DISCOVERY_MODE": "catalog",
+		"WORKERS_FREE_CONFIRMED": "true"
+	},
+	"d1_databases": [
+		{
+			"binding": "CATALOG_DB",
+			"database_name": "plot-twist-catalog",
+			"database_id": "0888ebd3-34ec-46e5-b1b0-234e78606aba"
+		}
+	]
 }
