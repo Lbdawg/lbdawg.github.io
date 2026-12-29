@@ -1,20 +1,24 @@
 /* Evidence gates, not a full-book safety guarantee. No source excerpts enter public records. */
 // Static, documentation-reviewed choice; never overridden or automatically substituted.
-// Active text model: https://developers.cloudflare.com/workers-ai/models/mistral-small-3.1-24b-instruct/
+// Active text model: https://developers.cloudflare.com/workers-ai/models/llama-3.3-70b-instruct-fp8-fast/
 // Free allowance and paid-billing-required exclusions: https://developers.cloudflare.com/workers-ai/platform/pricing/
 // This model is listed in pricing and is NOT in its paid-billing-required list.
-export const MODEL = '@cf/mistralai/mistral-small-3.1-24b-instruct';
+export const MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 export const LIMITS = Object.freeze({candidates:3,sourcesPerCandidate:3,sourceBytes:180000,sourceChars:13000,modelCalls:2,jobMs:24000});
 const DOMAINS = {
+ 'openlibrary.org':'library',
  'publishersweekly.com':'review','kirkusreviews.com':'review','libraryjournal.com':'review','booklistonline.com':'review','nypl.org':'library','loc.gov':'library','bl.uk':'library','kcls.org':'library',
  'penguinrandomhouse.com':'publisher','penguin.co.uk':'publisher','harpercollins.com':'publisher','harpercollins.co.uk':'publisher','simonandschuster.com':'publisher','simonandschuster.co.uk':'publisher','macmillan.com':'publisher','us.macmillan.com':'publisher','bloomsbury.com':'publisher','wwnorton.com':'publisher','hachettebookgroup.com':'publisher','hachette.co.uk':'publisher','faber.co.uk':'publisher','canongate.co.uk':'publisher','profilebooks.com':'publisher','allenandunwin.com':'publisher','press.princeton.edu':'publisher','press.uchicago.edu':'publisher','yalebooks.yale.edu':'publisher','mitpress.mit.edu':'publisher','en.kobunsha.com':'publisher','groveatlantic.com':'publisher','melvillehouse.com':'publisher','serpentstail.com':'publisher'
 };
 export function normalizeText(value){return String(value??'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();}
+export function isCatalogRecordURL(raw){
+ try{const u=new URL(raw),p=u.searchParams;return u.protocol==='https:'&&u.hostname==='openlibrary.org'&&!u.username&&!u.password&&!u.port&&!u.hash&&u.pathname==='/search.json'&&[...p.keys()].length===3&&/^key:\/works\/OL\d+W$/.test(p.get('q')||'')&&p.get('fields')==='key,title,author_name,first_publish_year'&&p.get('limit')==='1';}catch{return false;}
+}
 export function sourceURL(raw){
  try{const u=new URL(raw);if(u.protocol!=='https:'||u.username||u.password||u.port||u.hash||u.href.length>1500)return null;
  const host=u.hostname.toLowerCase();const domain=Object.keys(DOMAINS).sort((a,b)=>b.length-a.length).find(d=>host===d||host===`www.${d}`);if(!domain)return null;
  // No search endpoints, embedded destinations, credentials or arbitrary URL proxying.
- if(/(?:\/search(?:\/|$)|\/login(?:\/|$)|\/account(?:\/|$)|\/redirect(?:\/|$))/i.test(u.pathname)||[...u.searchParams].some(([k,v])=>/url|redirect|token|key|password|callback/i.test(k)||/https?:|\/\//i.test(v)))return null;
+ if((/^\/search(?:\.json)?(?:\/|$)/i.test(u.pathname)&&!isCatalogRecordURL(u.href))||/(?:\/login(?:\/|$)|\/account(?:\/|$)|\/redirect(?:\/|$)|\/verify_human(?:\/|$))/i.test(u.pathname)||[...u.searchParams].some(([k,v])=>/url|redirect|token|key|password|callback/i.test(k)||/https?:|\/\//i.test(v)))return null;
  for(const key of [...u.searchParams.keys()])if(/^utm_|^fbclid$|^gclid$/i.test(key))u.searchParams.delete(key);
  return {url:u.href,type:DOMAINS[domain]};}catch{return null;}
 }
@@ -68,7 +72,11 @@ export function validateReviewedResult(record,{candidate,sources=[],existingTitl
  if(urls.size<2||!actual.some(s=>['review','library'].includes(sourceURL(s.url).type))||!actual.some(s=>['publisher','library'].includes(sourceURL(s.url).type)))fail('insufficient_actual_sources');
  const evidence=Array.isArray(r.evidence)?r.evidence:[];const perSource=new Map();const proven=new Set();
  for(const e of evidence){if(!e||typeof e!=='object'){fail('invalid_evidence');continue;}const s=actual.find(x=>x.url===e.url);if(!s||!literal(e.quote,s.text)){fail('nonliteral_or_unfetched_evidence');continue;}perSource.set(e.url,(perSource.get(e.url)||0)+words(e.quote).length);proven.add(e.field);
- if(e.field==='original_year'&&(!new RegExp(`\\b${r.original_year}\\b`).test(e.quote)||!/(?:original(?:ly)?|first|initial|debut).{0,50}(?:publish|edition|appear)|(?:publish|edition).{0,40}(?:original|first)/i.test(e.quote)))fail('year_not_original_publication_witness');
+ if(e.field==='original_year'){
+  const prose=/(?:original(?:ly)?|first|initial|debut).{0,50}(?:publish|edition|appear)|(?:publish|edition).{0,40}(?:original|first)/i.test(e.quote);
+  const libraryField=isCatalogRecordURL(e.url)&&new RegExp('"first_publish_year"\\s*:\\s*'+r.original_year+'(?:\\s*[,}]|\\s*$)').test(e.quote);
+  if(!new RegExp(`\\b${r.original_year}\\b`).test(e.quote)||(!prose&&!libraryField))fail('year_not_original_publication_witness');
+ }
  if(e.field==='category'&&((r.category==='nonfiction'&&/\b(?:novel|fictional|a work of fiction)\b/i.test(e.quote))||(r.category==='fiction'&&/\b(?:nonfiction|non-fiction|popular science|biography|memoir)\b/i.test(e.quote))))fail('conflicting_category_witness');
  if(e.field==='self_contained'&&!/self.contained|stand.alone|independent (?:story|narrative)|complete (?:beginning|story|narrative)|bounded (?:project|narrative)|beginning and ending|from .{1,60} to /i.test(e.quote))fail('no_positive_self_contained_witness');
  if(e.field==='format'&&r.format==='standalone'&&!/stand.?alone/i.test(e.quote))fail('no_formal_standalone_witness');
@@ -83,6 +91,16 @@ export function validateReviewedResult(record,{candidate,sources=[],existingTitl
  if(!r.assessment||r.assessment.excluded_themes!==false||r.assessment.fit!=='supported'||!meaningful(r.assessment.reason)||r.assessment.source_based!==true)fail('uncertain_content_assessment');
  const publicText=[r.summary,r.hook,...(Array.isArray(r.topics)?r.topics:[]),...(Array.isArray(r.content_flags)?r.content_flags:[]),r.assessment?.reason].join(' ');
  if(blockedTheme(publicText,r.category)||actual.some(s=>blockedTheme(s.text,r.category)))fail('blocked_theme_evidence');
+ // Observed failure guards supplement, not replace, source-based semantic review.
+ // A topic mentioned in a review does not establish an author's participation.
+ if(r.category==='nonfiction'){
+  const surname=normalizeText(r.author).split(' ').at(-1),claims=normalizeText(`${r.hook||''} ${r.summary||''}`),sourceText=normalizeText(actual.map(s=>s.text).join(' '));
+  const subject=surname?.length>=3?`(?:${surname}|the author)`:'the author';
+  const action='(?:was involved|participated|worked on|took part|contributed to|helped collect|led the|conducted the)';
+  if(new RegExp(`\\b${subject}\\b.{0,45}\\b${action}\\b`).test(claims)&&!new RegExp(`\\b${subject}\\b.{0,100}\\b${action}\\b`).test(sourceText))fail('unsupported_author_participation');
+ }
+ const notes=normalizeText((Array.isArray(r.content_flags)?r.content_flags:[]).join(' ')),sourceNotes=normalizeText(actual.map(s=>s.text).join(' '));
+ for(const theme of [/\b(?:death|dead|dies|dying|bereavement|bereaved|grief|grieving)\b/,/\b(?:illness|disease|sick|cancer|dementia)\b/])if(theme.test(notes)&&!theme.test(sourceNotes))fail('unsupported_content_note');
  if(!['unknown','series','standalone'].includes(r.format)||!meaningful(r.format_evidence))fail('invalid_format_evidence');
  if(r.format!=='unknown'&&!proven.has('format'))fail('missing_formal_format_witness');
  if(r.format==='series'&&(!r.series_name||!Number.isFinite(r.volume)||r.volume<1))fail('invalid_series_order');
