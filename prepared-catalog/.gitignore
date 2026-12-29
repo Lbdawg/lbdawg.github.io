@@ -1,0 +1,8 @@
+node_modules/
+data/catalog.sqlite
+data/catalog.sqlite.new
+data/prepared/
+data/reviewed-input.json
+data/approvals.json
+research/
+public/
